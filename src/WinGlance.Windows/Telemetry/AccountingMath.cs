@@ -8,6 +8,13 @@ internal static class AccountingMath
     internal const double MaximumContinuousSeconds = 5;
     internal static bool Continuous(double seconds) => double.IsFinite(seconds) && seconds > 0.001 && seconds <= MaximumContinuousSeconds;
 
+    internal static double? CpuPercent(long ticksDelta, double seconds, int processors)
+    {
+        if (ticksDelta < 0 || !double.IsFinite(seconds) || seconds <= 0.001 || processors <= 0) return null;
+        double percent = ticksDelta / (double)TimeSpan.TicksPerSecond / processors / seconds * 100;
+        return !double.IsFinite(percent) || percent > 100.000001 ? null : Math.Min(100, percent);
+    }
+
     internal static MetricAccounting Missing(MetricState state, double seconds, string? detail = null) =>
         new(null, 0, null, state, IntervalSeconds: Math.Max(0, seconds), Detail: detail);
 

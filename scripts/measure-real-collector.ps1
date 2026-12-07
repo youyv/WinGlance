@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [ValidateRange(1, 10)][int]$Rounds = 5,
     [ValidateRange(5, 120)][int]$Frames = 60,
-    [switch]$NoTrace
+    [switch]$NoTrace,
+    [switch]$LegacyLines
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -17,6 +18,7 @@ if ([IO.Path]::GetFileName($CollectorPath) -ne 'WinGlance.Collector.exe') { thro
 # checks exact parent identity, and never finds/stops an existing user collector.
 $captureArguments = @($live, 'collector', '--exe', $CollectorPath, '--output', $OutputDirectory, '--rounds', $Rounds, '--frames', $Frames)
 if ($NoTrace) { $captureArguments += '--no-trace' }
+if ($LegacyLines) { $captureArguments += '--legacy-lines' }
 & $dotnet @captureArguments
 if ($LASTEXITCODE -ne 0) { throw 'The collector capture did not complete; preserve its partial evidence.' }
 foreach ($trace in Get-ChildItem -LiteralPath $OutputDirectory -Filter '*.nettrace' -File) {

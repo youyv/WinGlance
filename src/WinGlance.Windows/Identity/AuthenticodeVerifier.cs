@@ -15,7 +15,7 @@ internal static class AuthenticodeVerifier
         {
             using var name = new NativeString(path);
             var file = new FileInfoNative { Size = (uint)Marshal.SizeOf<FileInfoNative>(), FilePath = name.Pointer };
-            if (VerifyObject(file, 1)) return Publisher(path);
+            if (VerifyObject(file, 1) is { } embedded) return embedded;
             // Most Windows components are catalog signed rather than embedded signed.
             using var input = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             (bool MicrosoftVerified, string? Publisher)? fallback = null;
@@ -46,10 +46,7 @@ internal static class AuthenticodeVerifier
                                 MemberFile = input.DangerousGetHandle(), CalculatedFileHash = pinnedHash.AddrOfPinnedObject(),
                                 CalculatedFileHashSize = length, CatAdmin = admin
                             };
-                            if (!VerifyObject(member, 2)) return null;
-                            try { return Publisher(info.CatalogFile); }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
-                            { return null; }
+                            return VerifyObject(member, 2);
                         }, catalog => CryptCATAdminReleaseCatalogContext(admin, catalog, 0));
                         if (result is { MicrosoftVerified: true } trusted) return trusted;
                         fallback ??= result;
@@ -64,19 +61,28 @@ internal static class AuthenticodeVerifier
         return (false, null);
     }
 
-    private static (bool MicrosoftVerified, string? Publisher) Publisher(string signedFile)
+    private static (bool MicrosoftVerified, string? Publisher) Publisher(IntPtr state)
     {
-#pragma warning disable SYSLIB0057
-        using var signedCertificate = X509Certificate.CreateFromSignedFile(signedFile);
-        using var certificate = new X509Certificate2(signedCertificate);
-#pragma warning restore SYSLIB0057
-        var publisher = certificate.GetNameInfo(X509NameType.SimpleName, false);
-        // The certificate is read only after WinVerifyTrust validated the signed object.
-        var microsoft = publisher is "Microsoft Corporation" or "Microsoft Windows" or "Microsoft Windows Publisher";
-        return (microsoft, publisher);
+        var provider = WTHelperProvDataFromStateData(state);
+        var signerPointer = provider == 0 ? 0 : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+        if (signerPointer == 0) return (false, null);
+        var signer = Marshal.PtrToStructure<ProviderSigner>(signerPointer);
+        if (signer.Error != 0 || signer.ChainContext == 0 || signer.CertCount == 0 || signer.Certs == 0) return (false, null);
+        // Use the signer from this exact WinVerifyTrust state, not a second file lookup.
+        var cert = Marshal.PtrToStructure<ProviderCertificate>(signer.Certs);
+        using var certificate = new X509Certificate2(cert.Certificate);
+        return (IsMicrosoftChain(signer.ChainContext), certificate.GetNameInfo(X509NameType.SimpleName, false));
     }
 
-    private static bool VerifyObject<T>(T obj, uint choice) where T : struct
+    internal static bool IsMicrosoftChain(IntPtr chain)
+    {
+        if (chain == 0) return false;
+        var parameters = new ChainPolicyParameters { Size = (uint)Marshal.SizeOf<ChainPolicyParameters>() };
+        var status = new ChainPolicyStatus { Size = (uint)Marshal.SizeOf<ChainPolicyStatus>() };
+        return CertVerifyCertificateChainPolicy((IntPtr)7, chain, ref parameters, ref status) && status.Error == 0;
+    }
+
+    private static (bool MicrosoftVerified, string? Publisher)? VerifyObject<T>(T obj, uint choice) where T : struct
     {
         var pointer = Marshal.AllocHGlobal(Marshal.SizeOf<T>());
         try
@@ -90,11 +96,27 @@ internal static class AuthenticodeVerifier
                 ProviderFlags = 0x1000 | 0x10
             };
             var action = VerifyAction;
-            try { return WinVerifyTrust(new IntPtr(-1), ref action, ref data) == 0; }
+            try { return WinVerifyTrust(new IntPtr(-1), ref action, ref data) == 0 ? Publisher(data.StateData) : null; }
             finally { data.StateAction = 2; WinVerifyTrust(new IntPtr(-1), ref action, ref data); }
         }
         finally { Marshal.FreeHGlobal(pointer); }
     }
+
+    [StructLayout(LayoutKind.Sequential)] private struct ProviderSigner
+    {
+        public uint Size, VerifyTimeLow, VerifyTimeHigh, CertCount;
+        public IntPtr Certs;
+        public uint SignerType;
+        public IntPtr Signer;
+        public uint Error, CounterSignerCount;
+        public IntPtr CounterSigners, ChainContext;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct ProviderCertificate { public uint Size; public IntPtr Certificate; }
+    [StructLayout(LayoutKind.Sequential)] private struct ChainPolicyParameters { public uint Size, Flags; public IntPtr Extra; }
+    [StructLayout(LayoutKind.Sequential)] private struct ChainPolicyStatus { public uint Size, Error; public int ChainIndex, ElementIndex; public IntPtr Extra; }
+    [DllImport("wintrust.dll", ExactSpelling = true)] private static extern IntPtr WTHelperProvDataFromStateData(IntPtr state);
+    [DllImport("wintrust.dll", ExactSpelling = true)] private static extern IntPtr WTHelperGetProvSignerFromChain(IntPtr provider, uint index, [MarshalAs(UnmanagedType.Bool)] bool counterSigner, uint counterIndex);
+    [DllImport("crypt32.dll", ExactSpelling = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CertVerifyCertificateChainPolicy(IntPtr policy, IntPtr chain, ref ChainPolicyParameters parameters, ref ChainPolicyStatus status);
 
     private sealed class NativeString(string value) : IDisposable
     {

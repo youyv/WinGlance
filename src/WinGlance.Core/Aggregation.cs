@@ -14,11 +14,24 @@ public static class SoftwareAggregator
                 var identity = members.Select(p => p.Software)
                     .OrderByDescending(s => s.IconPath is not null)
                     .ThenByDescending(s => s.DisplayName != s.ProcessName).First();
-                return new SoftwareSample(group.Key, identity, members,
+                var sample = new SoftwareSample(group.Key, identity, members,
                     Sum(members, p => p.CpuPercent), Sum(members, p => p.PrivateWorkingSetBytes),
                     Sum(members, p => p.DownloadBytesPerSecond), Sum(members, p => p.UploadBytesPerSecond),
                     Sum(members, p => p.DiskReadBytesPerSecond), Sum(members, p => p.DiskWriteBytesPerSecond),
                     AggregateGpu(members), Sum(members, p => p.DedicatedGpuBytes), Sum(members, p => p.SharedGpuBytes));
+                var unavailable = new Dictionary<StatisticMetric, UnavailableReason>();
+                foreach (var metric in Enum.GetValues<StatisticMetric>())
+                {
+                    if (ProcessMetricAvailability.Value(sample, metric) is not null) continue;
+                    var missing = members.Where(p => ProcessMetricAvailability.Value(p, metric) is not { } v || !double.IsFinite(v) || v < 0).ToArray();
+                    var reasons = missing.Select(p => p.Unavailable.GetValueOrDefault(metric,
+                        metric == StatisticMetric.Gpu ? ProcessMetricAvailability.FromState(p.GpuState) : UnavailableReason.Error)).ToArray();
+                    unavailable[metric] = missing.Length > 0 && missing.Length < members.Length && reasons.All(r => r == UnavailableReason.WarmingUp)
+                        ? UnavailableReason.MemberWarmingUp : reasons.Contains(UnavailableReason.PermissionRequired) ? UnavailableReason.PermissionRequired
+                        : reasons.Contains(UnavailableReason.Unsupported) ? UnavailableReason.Unsupported
+                        : reasons.Length > 0 && reasons.All(r => r == UnavailableReason.WarmingUp) ? UnavailableReason.WarmingUp : UnavailableReason.Error;
+                }
+                return sample with { Unavailable = unavailable };
             }).ToArray();
     }
 

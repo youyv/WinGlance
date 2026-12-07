@@ -3,6 +3,18 @@ namespace WinGlance.App.Services;
 internal readonly record struct WorkArea(int X, int Y, int Width, int Height);
 internal static class OverlayPlacement
 {
+    internal static (int X, int Y) Snap(int x, int y, int width, int height, WorkArea area, double dpi)
+    {
+        var position = Recover(x, y, width, height, [area]);
+        double distance = 8 * (double.IsFinite(dpi) && dpi > 0 ? dpi : 96) / 96;
+        int right = area.X + Math.Max(0, area.Width - width), bottom = area.Y + Math.Max(0, area.Height - height);
+        int px = position.X, py = position.Y;
+        if (px - area.X <= distance && px - area.X <= right - px) px = area.X;
+        else if (right - px <= distance) px = right;
+        if (py - area.Y <= distance && py - area.Y <= bottom - py) py = area.Y;
+        else if (bottom - py <= distance) py = bottom;
+        return (px, py);
+    }
     // XAML dimensions are DIPs; AppWindow.Resize accepts physical pixels.
     internal static (int Width, int Height) SizeForScale(double scale, double widthDip = 510, double heightDip = 58)
     {

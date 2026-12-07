@@ -6,11 +6,19 @@ public sealed class AppSettings
 {
     private static readonly string FilePath = Path.Combine(AppPaths.DataDirectory, "settings.json");
     private static readonly object SaveLock = new();
+    private int _statisticsFlushSeconds = 300;
+    public int StatisticsFlushSeconds
+    {
+        get => _statisticsFlushSeconds;
+        set => _statisticsFlushSeconds = value is 30 or 120 or 300 ? value : 300;
+    }
     public string Theme { get; set; } = "System";
     public bool HideSystem { get; set; } = true;
     public bool CloseToTray { get; set; } = true;
     public bool ShowOverlay { get; set; }
     public bool OverlayClickThrough { get; set; }
+    public string OverlayVisibilityHotkey { get; set; } = "";
+    public string OverlayInteractionHotkey { get; set; } = "";
     public OverlayPreset OverlayPreset { get; set; } = OverlayPreset.Standard;
     public double OverlayOpacity { get; set; } = .8;
     public int? OverlayX { get; set; }

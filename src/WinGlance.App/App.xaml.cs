@@ -12,12 +12,9 @@ public partial class App : Application
         InitializeComponent();
         DebugSettings.XamlResourceReferenceFailed += (_, e) => Log("resource", e.Message);
         DebugSettings.BindingFailed += (_, e) => Log("binding", e.Message);
-        UnhandledException += (_, e) =>
-        {
-            var directory = AppPaths.DataDirectory;
-            Directory.CreateDirectory(directory);
-            File.WriteAllText(Path.Combine(directory, "app-error.log"), $"{DateTimeOffset.Now:O}\n{e.Message}\n{e.Exception}\n" + string.Join("\n", e.Exception.Data.Keys.Cast<object>().Select(key => $"{key}: {e.Exception.Data[key]}")));
-        };
+        UnhandledException += (_, e) => ErrorLog.Write("xaml-unhandled", $"{e.Message}\n{e.Exception}");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => ErrorLog.Write("domain-unhandled", e.ExceptionObject?.ToString() ?? "Unknown exception");
+        TaskScheduler.UnobservedTaskException += (_, e) => ErrorLog.Write("task-unobserved", e.Exception.ToString());
     }
     private static void Log(string category, string message)
     {

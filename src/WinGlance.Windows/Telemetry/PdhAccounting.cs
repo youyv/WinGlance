@@ -71,7 +71,7 @@ internal sealed partial class PdhMetrics
             Stamp(AccountingMath.Gauge(gpuPercent, seconds, continuous, gpuState)),
             Stamp(AccountingMath.Gauge(totalDedicated, seconds, continuous, MetricState.Unsupported)),
             Stamp(AccountingMath.Gauge(totalShared, seconds, continuous, MetricState.Unsupported)), adapters, totalCapacity)
-        { PhysicalDisks = disks };
+        { PhysicalDisks = disks, GpuEngine = gpuPercent is not null ? engines.OrderByDescending(e => e.Value).ThenBy(e => e.Key, StringComparer.Ordinal).FirstOrDefault().Key : null };
     }
 
     private static Dictionary<string, long> AdapterMemory(CounterArray array)
@@ -194,4 +194,5 @@ internal sealed record PdhAccountingSample(double IntervalSeconds, DateTimeOffse
     IReadOnlyList<GpuAdapterAccounting> Adapters, long? DedicatedCapacityBytes)
 {
     public IReadOnlyList<PhysicalDiskSample> PhysicalDisks { get; init; } = [];
+    public string? GpuEngine { get; init; }
 }

@@ -133,7 +133,7 @@ internal static class StatisticsRecordingProgressTests
         using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
         connection.Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "CREATE TRIGGER fail_recording_reset BEFORE DELETE ON buckets BEGIN SELECT RAISE(ABORT, 'fixture reset failure'); END";
+        command.CommandText = "CREATE TRIGGER fail_recording_reset BEFORE DELETE ON bucket_rows BEGIN SELECT RAISE(ABORT, 'fixture reset failure'); END";
         command.ExecuteNonQuery();
         try
         {

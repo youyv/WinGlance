@@ -5,7 +5,10 @@ public sealed record SystemAccounting(IReadOnlyDictionary<StatisticMetric, Metri
     string? NetworkScope = null, IReadOnlyList<NetworkInterfaceAccounting>? Networks = null,
     IReadOnlyList<GpuAdapterAccounting>? GpuAdapters = null, EtwQualityAccounting? EtwQuality = null,
     long? CpuBusyTicksDelta = null, long? CpuTotalTicksDelta = null, int LogicalProcessors = 0,
-    long? TotalMemoryBytes = null, long? DedicatedGpuCapacityBytes = null);
+    long? TotalMemoryBytes = null, long? DedicatedGpuCapacityBytes = null)
+{
+    public string? GpuEngine { get; init; }
+}
 
 public sealed record NetworkInterfaceAccounting(string Id, string Name, ulong InterfaceLuid,
     long? DownloadBytesDelta, long? UploadBytesDelta, double IntervalSeconds,

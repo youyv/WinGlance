@@ -4,7 +4,7 @@ namespace WinGlance.Core;
 public sealed class HistoryBuffer
 {
     private readonly object _gate = new();
-    private readonly Dictionary<string, List<HistoryPoint>> _series = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, BoundedDeque<HistoryPoint>> _series = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeSpan _retention;
     private readonly int _maxSeries;
     private readonly int _maxPointsPerSeries;
@@ -32,11 +32,10 @@ public sealed class HistoryBuffer
             var present = software.Select(item => item.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var (key, points) in _series.ToArray())
             {
-                points.RemoveAll(p => p.Timestamp < cutoff);
+                while (points.Count > 0 && points[0].Timestamp < cutoff) points.RemoveFirst();
                 if (points.Count == 0) _series.Remove(key);
                 else if (!present.Contains(key) && HasValue(points[^1]) && points[^1].Timestamp < timestamp)
                     points.Add(Missing(timestamp));
-                if (points.Count > _maxPointsPerSeries) points.RemoveRange(0, points.Count - _maxPointsPerSeries);
             }
             foreach (var item in software)
             {
@@ -47,7 +46,7 @@ public sealed class HistoryBuffer
                         var oldest = _series.MinBy(pair => pair.Value[^1].Timestamp).Key;
                         _series.Remove(oldest);
                     }
-                    _series[item.Key] = points = [];
+                    _series[item.Key] = points = new(_maxPointsPerSeries);
                 }
                 var point = new HistoryPoint(timestamp, item.CpuPercent, item.GpuPercent,
                     item.DownloadBytesPerSecond, item.UploadBytesPerSecond);
@@ -55,7 +54,6 @@ public sealed class HistoryBuffer
                     points.Add(Missing(points[^1].Timestamp.AddSeconds(1)));
                 if (points.Count > 0 && points[^1].Timestamp == timestamp) points[^1] = point;
                 else points.Add(point);
-                if (points.Count > _maxPointsPerSeries) points.RemoveRange(0, points.Count - _maxPointsPerSeries);
             }
         }
     }

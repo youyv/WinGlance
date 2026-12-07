@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using Microsoft.UI.Xaml.Media.Imaging;
 using WinGlance.Core;
 using WinGlance.Statistics;
+using WinGlance.App.Services;
 
 namespace WinGlance.App.ViewModels;
 
@@ -80,7 +81,7 @@ public sealed class StatisticsRow : INotifyPropertyChanged
         if (_iconPath != app.Software.IconPath)
         {
             _iconPath = app.Software.IconPath;
-            try { Icon = _iconPath is null ? null : new BitmapImage(new Uri(_iconPath)) { DecodePixelWidth = 40 }; } catch { Icon = null; }
+            Icon = IconCache.Get(_iconPath);
             PropertyChanged?.Invoke(this, new(nameof(Icon)));
         }
         string first, second, third, fourth, fh = "", sh = "", th = "", qh = "";

@@ -12,6 +12,7 @@ namespace WinGlance.App.Controls;
 /// <summary>Time-aware, bounded chart. Incomplete buckets never bridge an unobserved interval.</summary>
 public sealed class StatisticsChart : Canvas
 {
+    protected override Microsoft.UI.Xaml.Automation.Peers.AutomationPeer OnCreateAutomationPeer() => new ChartAutomationPeer(this);
     private IReadOnlyList<StatisticsTrendPoint> _source = [];
     private DateTimeOffset _start, _end;
     private StatisticMetric _metric;
@@ -24,10 +25,33 @@ public sealed class StatisticsChart : Canvas
     private readonly List<Polyline> _segments = [];
     private readonly List<TextBlock> _labels = [];
     private int _labelCount;
-    public StatisticsChart() { SizeChanged += (_, _) => Draw(); ActualThemeChanged += (_, _) => Draw(); }
+    private readonly ChartInspection _inspection;
+    private string _scaleDescription = "";
+    public event Action<SpikeContributor>? ContributorSelected;
+    public StatisticsChart()
+    {
+        SizeChanged += (_, _) => Draw(); ActualThemeChanged += (_, _) => Draw();
+        _inspection = new(this); _inspection.Selected += c => ContributorSelected?.Invoke(c);
+        PointerMoved += (_, e) =>
+        {
+            if (_source.Count == 0 || ActualWidth < 1) return;
+            var point = e.GetCurrentPoint(this).Position;
+            var time = _start.AddSeconds(Math.Clamp(point.X / ActualWidth, 0, 1) * Math.Max(0, (_end - _start).TotalSeconds));
+            var bucket = _source.FirstOrDefault(p => p.StartUtc <= time && p.EndUtc >= time);
+            if (bucket is null) { _inspection.Close(); return; }
+            var metric = bucket.Metrics.GetValueOrDefault(_metric);
+            var second = _second is { } other ? bucket.Metrics.GetValueOrDefault(other) : null;
+            bool bytes = _metric is StatisticMetric.Download or StatisticMetric.DiskRead or StatisticMetric.Upload or StatisticMetric.DiskWrite;
+            string summary = bytes ? "本桶累计 " + Display.Bytes(metric?.Bytes is { } a && (_second is null || second?.Bytes is not null) ? a + (double)(second?.Bytes ?? 0) : null)
+                : "本桶平均 " + (_metric is StatisticMetric.Cpu or StatisticMetric.Gpu ? Display.Percent(metric?.Average) : Display.Bytes(metric?.Average));
+            _inspection.Show(point.X, point.Y, $"{bucket.StartUtc:O}-{_metric}-{_second}-{metric?.Attribution?.Sequence}-{second?.Attribution?.Sequence}-{summary}-{_scaleDescription}",
+                $"{bucket.StartUtc.LocalDateTime:MM-dd HH:mm:ss}–{bucket.EndUtc.LocalDateTime:HH:mm:ss}\n{_scaleDescription}\n{summary} · 以下为各指标独立采样峰值及同帧贡献", [metric?.Attribution, second?.Attribution]);
+        };
+    }
     public void SetSeries(IReadOnlyList<StatisticsTrendPoint> source, DateTimeOffset start, DateTimeOffset end,
         StatisticMetric metric, StatisticMetric? second = null)
     {
+        if (metric != _metric || second != _second || start != _start) _inspection.Close();
         _source = source; _start = start; _end = end; _metric = metric; _second = second; Draw();
     }
     private void Draw()
@@ -105,7 +129,7 @@ public sealed class StatisticsChart : Canvas
         var endLabel = Label(_end.LocalDateTime.ToString(span > 86400 ? "MM-dd HH:mm" : "HH:mm"), 0, height + 6, muted);
         endLabel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity)); SetLeft(endLabel, Math.Max(0, width - endLabel.DesiredSize.Width));
         string scale = percent ? "100%" : Display.Bytes(maximum);
-        ToolTipService.SetToolTip(this, $"纵轴上限 {scale} · {(bytes ? "每柱为对应时段累计量" : "有效观测期间平均值")}\n最多 {maxPoints} 个显示点；空白表示未观测，浅色柱表示覆盖不足。");
+        _scaleDescription = $"纵轴上限 {scale} · {(bytes ? "每柱为对应时段累计量" : "有效观测期间平均值")}\n最多 {maxPoints} 个显示点；空白表示未观测，浅色柱表示覆盖不足。";
         if (!points.Any(p => p.Value is not null)) Label("尚无有效观测", Math.Max(0, width / 2 - 42), Math.Max(0, height / 2 - 8), muted);
         else Label(scale, 4, 0, muted);
         HideUnused(_bars, bars); HideUnused(_dots, dots); HideUnused(_segments, segments); HideUnused(_labels, _labelCount);

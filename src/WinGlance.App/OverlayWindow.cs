@@ -45,6 +45,7 @@ public sealed class OverlayWindow : Window
     public event Action<string>? AppearanceFailed;
     public event Action? Hidden;
     private readonly nint _windowHandle;
+    private readonly OverlayPlacementHook _placementHook;
     private readonly AppSettings _settings;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _positionTimer;
 
@@ -52,6 +53,10 @@ public sealed class OverlayWindow : Window
     {
         _settings = settings;
         _windowHandle = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        _placementHook = new(_windowHandle, () => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_closed && !_preparingToExit) { RecoverPosition(); SavePosition(); }
+        }));
         Title = "WinGlance 悬浮条";
         _root = (Grid)XamlReader.Load("""
             <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -163,7 +168,7 @@ public sealed class OverlayWindow : Window
     }
     private void RecoverPosition()
     {
-        if (_closed || _preparingToExit) return;
+        if (_closed || _preparingToExit || _placementHook.Dragging) return;
         try
         {
             var previousEnvironment = (_textScale, _scale, _availableWidthDip, _availableHeightDip);
@@ -173,7 +178,7 @@ public sealed class OverlayWindow : Window
             _scale = dpi > 0 ? dpi / 96d : _root.XamlRoot?.RasterizationScale ?? 1;
             var areas = DesktopWorkAreas.Get();
             var anchor = _clickThrough?.Position ?? (AppWindow.Position.X, AppWindow.Position.Y);
-            var nearest = areas.OrderBy(area =>
+            var nearest = DesktopWorkAreas.ForWindow(_clickThrough?.Handle ?? _windowHandle) ?? areas.OrderBy(area =>
             {
                 double dx = Math.Clamp(anchor.X, area.X, area.X + area.Width) - (double)anchor.X;
                 double dy = Math.Clamp(anchor.Y, area.Y, area.Y + area.Height) - (double)anchor.Y;
@@ -187,7 +192,7 @@ public sealed class OverlayWindow : Window
             if (_clickThrough is not null)
             {
                 var currentNative = _clickThrough.Position;
-                var recovered = OverlayPlacement.Recover(currentNative.X, currentNative.Y, size.Width, size.Height, areas);
+                var recovered = OverlayPlacement.Snap(currentNative.X, currentNative.Y, size.Width, size.Height, nearest, _scale * 96);
                 _clickThrough.Invalidate();
                 RenderClickThrough(recovered.X, recovered.Y);
                 if (environmentChanged) RecordBackdropState("layout-environment-changed");
@@ -196,7 +201,7 @@ public sealed class OverlayWindow : Window
             if (AppWindow.Size.Width != size.Width || AppWindow.Size.Height != size.Height)
                 AppWindow.Resize(new Windows.Graphics.SizeInt32(size.Width, size.Height));
             var current = AppWindow.Position;
-            var position = OverlayPlacement.Recover(current.X, current.Y, size.Width, size.Height, areas);
+            var position = OverlayPlacement.Snap(current.X, current.Y, size.Width, size.Height, nearest, _scale * 96);
             if (position.X != current.X || position.Y != current.Y)
                 AppWindow.Move(new Windows.Graphics.PointInt32(position.X, position.Y));
             if (environmentChanged) RecordBackdropState("layout-environment-changed");
@@ -450,6 +455,7 @@ public sealed class OverlayWindow : Window
         _positionTimer?.Stop();
         if (_positionTimer is not null) _positionTimer.Tick -= PositionTimer_Tick;
         _closed = true; _visible = false;
+        _placementHook.Dispose();
         _clickThrough?.Dispose(); _clickThrough = null;
         if (!_preparingToExit) RecordBackdropState("closed");
         Activated -= Window_Activated;
@@ -474,10 +480,26 @@ public sealed class OverlayWindow : Window
         _xamlRoot = null;
         _backdrop.DiagnosticChanged -= Backdrop_DiagnosticChanged;
         // Hide/show reuses the native composition target. Only real shutdown disconnects it.
+        ReleaseBackdrop();
+    }
+
+    private bool _backdropReleased;
+    private void ReleaseBackdrop()
+    {
+        if (_backdropReleased) return;
+        _backdropReleased = true;
         try { SystemBackdrop = null; }
         catch (Exception ex) when (ex is COMException or ObjectDisposedException) { }
         try { _backdrop.ReleaseForClose(); }
         catch (Exception ex) when (ex is COMException or ObjectDisposedException) { }
+    }
+
+    internal void CloseForExit()
+    {
+        if (_closed) return;
+        PrepareForExit();
+        ReleaseBackdrop();
+        Close();
     }
 
     private void RebuildPresentation()

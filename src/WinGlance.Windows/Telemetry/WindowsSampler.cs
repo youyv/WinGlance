@@ -5,6 +5,7 @@ using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 using WinGlance.Core;
+using WinGlance.Windows.Identity;
 
 namespace WinGlance.Windows.Telemetry;
 
@@ -16,12 +17,13 @@ public sealed partial class WindowsSampler : IDisposable
     private readonly EtwTrafficCollector _traffic;
     private readonly bool _elevated;
     private readonly int _processorCount;
-    private Dictionary<ProcessIdentity, (long CpuTicks, long SampleTimestamp)> _cpuTimes = [];
+    private Dictionary<ProcessIdentity, (long CpuTicks, long SampleTimestamp, DateTimeOffset Utc)> _cpuTimes = [];
     private HashSet<ProcessIdentity> _knownIdentities = [];
     private long _lastTimestamp;
     private (ulong Idle, ulong Kernel, ulong User)? _systemTimes;
     private string? _selectedNetwork;
     private bool _disposed;
+    private readonly ProcessPathCache _paths = new();
 
     public WindowsSampler(IProcessIdentityResolver resolver)
     {
@@ -51,7 +53,7 @@ public sealed partial class WindowsSampler : IDisposable
         long identityTraceTicks = 0;
         var cpuAccounting = new Dictionary<ProcessIdentity, MetricAccounting>();
         var previousIdentities = _knownIdentities;
-        var newCpuTimes = new Dictionary<ProcessIdentity, (long CpuTicks, long SampleTimestamp)>();
+        var newCpuTimes = new Dictionary<ProcessIdentity, (long CpuTicks, long SampleTimestamp, DateTimeOffset Utc)>();
         var processes = new List<ProcessSample>();
         int inaccessible = 0;
 
@@ -69,14 +71,15 @@ public sealed partial class WindowsSampler : IDisposable
                 int session = -1;
                 try { started = process.StartTime.ToUniversalTime().Ticks; }
                 catch (Exception ex) when (IsProcessAccessFailure(ex)) { inaccessible++; }
-                try { cpuTicks = process.TotalProcessorTime.Ticks; }
-                catch (Exception ex) when (IsProcessAccessFailure(ex)) { }
+                var processIdentity = new ProcessIdentity(pid, started);
+                if (started > 0) cpuTicks = ReadCpuTicks(processIdentity);
                 long cpuTimestamp = Stopwatch.GetTimestamp();
                 var cpuUtc = DateTimeOffset.UtcNow;
                 try { session = process.SessionId; }
                 catch (Exception ex) when (IsProcessAccessFailure(ex)) { }
-                string? path = ReadExecutablePath(pid);
-                var processIdentity = new ProcessIdentity(pid, started);
+                string? path = _paths.Read(processIdentity, cpuTimestamp / (double)Stopwatch.Frequency,
+                    () => drained.Processes.GetValueOrDefault(processIdentity)?.Path ?? ReadExecutablePath(processIdentity));
+                path ??= drained.Processes.GetValueOrDefault(processIdentity)?.Path;
                 double? cpu = null;
                 if (started != 0 && cpuTicks.HasValue)
                 {
@@ -84,11 +87,11 @@ public sealed partial class WindowsSampler : IDisposable
                     {
                         double cpuInterval = (cpuTimestamp - previous.SampleTimestamp) / (double)Stopwatch.Frequency;
                         if (cpuInterval > 0.001)
-                            cpu = Math.Clamp((cpuTicks.Value - previous.CpuTicks) / (cpuInterval * TimeSpan.TicksPerSecond * _processorCount) * 100, 0, 100);
+                            cpu = AccountingMath.CpuPercent(cpuTicks.Value - previous.CpuTicks, cpuInterval, _processorCount);
                         cpuAccounting[processIdentity] = CpuMetric(cpuTicks.Value - previous.CpuTicks, cpuInterval,
                             !resetAccounting, cpuUtc);
                     }
-                    newCpuTimes[processIdentity] = (cpuTicks.Value, cpuTimestamp);
+                    newCpuTimes[processIdentity] = (cpuTicks.Value, cpuTimestamp, cpuUtc);
                 }
                 // A failed creation-time read must not turn a reused PID into a stable identity.
                 bool completeTraffic = hasInterval && started > 0 && trafficCapability.State == MetricState.Ready && _knownIdentities.Contains(processIdentity);
@@ -99,14 +102,24 @@ public sealed partial class WindowsSampler : IDisposable
                 try { software = _resolver.Resolve(pid, name, path, session, started); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException)
                 {
-                    software = new SoftwareIdentity(path ?? $"process:{name}", name, name, path, null,
+                    software = new SoftwareIdentity(IdentityPolicy.GroupKey(pid, started, name, path, session), name, name, path, null,
                         SoftwareCategory.Unknown, "无法读取软件身份信息");
                 }
                 if (identityStarted != 0) identityTraceTicks += Stopwatch.GetTimestamp() - identityStarted;
-                RememberSoftware(processIdentity, software);
                 // Ensure a process which exited while metadata was resolving is not confused with a recycled PID.
-                try { if (process.HasExited) continue; }
+                try
+                {
+                    if (process.HasExited)
+                    {
+                        // CPU/ETW can still publish this generation below. Retain metadata,
+                        // leaving the first statistics binding to that actual publication.
+                        if (started > 0 && !_softwareHistory.ContainsKey(processIdentity))
+                            _softwareHistory[processIdentity] = (software, Stopwatch.GetTimestamp());
+                        continue;
+                    }
+                }
                 catch (Exception ex) when (IsProcessAccessFailure(ex)) { }
+                software = RememberSoftware(processIdentity, software);
                 // Commit the retained baseline only for a live row. If metadata resolution races
                 // process exit, CaptureExitedCpu must still measure from the previous sample.
                 if (started != 0 && cpuTicks.HasValue)
@@ -117,12 +130,27 @@ public sealed partial class WindowsSampler : IDisposable
                     pdh.Engines.TryGetValue(pid, out var engines) ? engines : new Dictionary<string, double>(),
                     pdh.DedicatedAvailable && !pdh.InvalidDedicatedPids.Contains(pid) ? pdh.Dedicated.GetValueOrDefault(pid) : null,
                     pdh.SharedAvailable && !pdh.InvalidSharedPids.Contains(pid) ? pdh.Shared.GetValueOrDefault(pid) : null,
-                    pdh.InvalidGpuPids.Contains(pid) ? MetricState.Error : pdh.GpuCapability.State));
+                    pdh.InvalidGpuPids.Contains(pid) ? MetricState.Error : pdh.GpuCapability.State)
+                {
+                    Unavailable = ProcessMetricAvailability.Create(cpu, cpuTicks.HasValue, started > 0,
+                        _cpuTimes.ContainsKey(processIdentity), previousIdentities.Contains(processIdentity),
+                        trafficCapability.State, pdh.GpuCapability.State, pdh.InvalidGpuPids.Contains(pid),
+                        pdh.WorkingSetSupported ? MetricState.Ready : MetricState.Unsupported, pdh.GpuMemoryCapability.State)
+                });
             }
         }
-        CaptureExitedCpu(processes.Select(p => p.Identity).ToHashSet(), cpuAccounting, resetAccounting);
+        var liveIdentities = processes.Select(p => p.Identity).ToHashSet();
+        if (_resolver is IProcessContextResolver contexts)
+        {
+            contexts.SetLiveIdentities(liveIdentities);
+            for (int i = 0; i < processes.Count; i++)
+                processes[i] = processes[i] with { Context = contexts.ResolveContext(processes[i].Identity) };
+        }
+        CaptureExitedCpu(liveIdentities, cpuAccounting, resetAccounting);
+        RecoverTerminalCpu(drained, previousIdentities, cpuAccounting, resetAccounting);
         _cpuTimes = newCpuTimes;
-        _knownIdentities = processes.Select(p => p.Identity).ToHashSet();
+        _knownIdentities = liveIdentities;
+        _paths.Retain(_knownIdentities.Concat(_cpuHandles.Keys).ToHashSet());
         _traffic.SetIdentities(processes.Select(p => p.Identity));
         DiagnosticTrace.End("collector.processesIncludingIdentity", stageTrace, count: processes.Count);
         if (sampleTrace != 0) DiagnosticTrace.Log.Stage("collector.identity", 1000d * identityTraceTicks / Stopwatch.Frequency, 0, processes.Count);
@@ -161,6 +189,7 @@ public sealed partial class WindowsSampler : IDisposable
             {
                 NetworkInterfaces = network.Interfaces,
                 DefaultNetworkInterfaceId = network.Id,
+                GpuEngine = pdh.Accounting?.GpuEngine,
                 PhysicalDisks = pdh.Accounting?.PhysicalDisks ?? []
             }, processes, capabilities, _elevated)
         {
@@ -225,10 +254,18 @@ public sealed partial class WindowsSampler : IDisposable
         return percent;
     }
 
-    private static string? ReadExecutablePath(int pid)
+    private string? ReadExecutablePath(ProcessIdentity identity)
     {
-        using var handle = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (_cpuHandles.TryGetValue(identity, out var held)) return ReadExecutablePath(held.Handle);
+        using var handle = OpenProcess(0x1000, false, identity.Pid); // PROCESS_QUERY_LIMITED_INFORMATION
         if (handle.IsInvalid) return null;
+        if (identity.StartTimeUtcTicks > 0 && (!GetProcessTimesAccounting(handle, out long created, out _, out _, out _) ||
+            created <= 0 || DateTime.FromFileTimeUtc(created).Ticks != identity.StartTimeUtcTicks)) return null;
+        return ReadExecutablePath(handle);
+    }
+
+    private static string? ReadExecutablePath(SafeProcessHandle handle)
+    {
         var path = new StringBuilder(1024);
         int size = path.Capacity;
         if (QueryFullProcessImageName(handle, 0, path, ref size)) return path.ToString();

@@ -18,6 +18,12 @@ public sealed partial class MainWindow : Window
 {
     private readonly CollectorClient _client;
     private readonly ConnectionDetailsMonitor _connections = new();
+    private readonly EndpointSearch _endpointSearch = new();
+    private EndpointQuery? _endpointQuery;
+    private EndpointSearchResult? _endpointResult;
+    private long _endpointRevision;
+    private bool _endpointBusy;
+    private DateTimeOffset _lastEndpointQuery;
     private IReadOnlyList<ProcessConnection> _connectionRows = [];
     private readonly ConnectionDetailsPresentation _connectionView = new();
     private MenuFlyout? _connectionMenu;
@@ -25,8 +31,9 @@ public sealed partial class MainWindow : Window
     private readonly LiveSnapshotStore _live = new();
     private int _uiQueued;
     private readonly HashSet<string> _expanded = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Sparkline> _inspectedCharts = [];
     private readonly AppSettings _settings = AppSettings.Load();
-    private readonly StatisticsService _statistics = new(Path.Combine(AppPaths.DataDirectory, "statistics.db"));
+    private readonly StatisticsService _statistics;
     private StatisticsView? _statisticsView;
     private bool _statisticsSelected;
     private volatile bool _exitStarted;
@@ -53,6 +60,7 @@ public sealed partial class MainWindow : Window
 
     public MainWindow()
     {
+        _statistics = new(Path.Combine(AppPaths.DataDirectory, "statistics.db"), flushIntervalSeconds: _settings.StatisticsFlushSeconds);
         _client = new(_live, _statistics);
         InitializeComponent();
         Title = "WinGlance";
@@ -78,7 +86,7 @@ public sealed partial class MainWindow : Window
         _sessionEnd = new SessionEndCoordinator(
             StopForExit,
             () => _statistics.FlushAsync(), FinishPersistenceAsync, LogSaveError);
-        _tray = new TrayIcon(WinRT.Interop.WindowNative.GetWindowHandle(this))
+        _tray = new TrayIcon(WinRT.Interop.WindowNative.GetWindowHandle(this), action => DispatcherQueue.TryEnqueue(() => action()))
         {
             ShowRequested = ShowMain,
             OverlayRequested = ToggleOverlay,
@@ -96,16 +104,16 @@ public sealed partial class MainWindow : Window
             e.Cancel = true;
             if (!_exiting && _settings.CloseToTray && _tray.IsAvailable)
             {
-                _hidden = true; ClearConnectionDetails(); _statisticsView?.SetActive(false); AppWindow.Hide();
+                _hidden = true; _live.PresentationEnabled = false; SuspendEndpointSearch(); ClearConnectionDetails(); _statisticsView?.SetActive(false); AppWindow.Hide();
             }
             else ExitApp();
         };
         AppWindow.Changed += (_, args) =>
         {
             if (!_hidden && AppWindow.Presenter is OverlappedPresenter p && p.State == OverlappedPresenterState.Minimized && _tray.IsAvailable)
-            { _hidden = true; ClearConnectionDetails(); _statisticsView?.SetActive(false); AppWindow.Hide(); }
+            { _hidden = true; _live.PresentationEnabled = false; SuspendEndpointSearch(); ClearConnectionDetails(); _statisticsView?.SetActive(false); AppWindow.Hide(); }
         };
-        Closed += (_, _) => { _connections.Dispose(); _client.Dispose(); _tray.Dispose(); _overlay?.Close(); _statisticsView?.SetActive(false); };
+        Closed += (_, _) => CompleteWindowExit();
         _connections.Updated += update => DispatcherQueue.TryEnqueue(() =>
         {
             if (_exitStarted || _hidden || _paused || _statisticsSelected || !_connections.IsCurrent(update)) return;
@@ -126,6 +134,25 @@ public sealed partial class MainWindow : Window
         };
         _client.ConnectionChanged += () => DispatcherQueue.TryEnqueue(UpdateCollectionState);
         _ready = true;
+        foreach (var chart in new[] { CpuChart, GpuChart, DownloadChart, UploadChart, DiskReadChart, DiskWriteChart })
+        {
+            chart.ContributorSelected += SelectContributor;
+            chart.InspectionChanged += open =>
+            {
+                if (open) _inspectedCharts.Add(chart); else _inspectedCharts.Remove(chart);
+                SearchHelp.IsOpen = false;
+                // Removing the attached tooltip also cancels its pending hover timer.
+                ToolTipService.SetToolTip(SearchBox, _inspectedCharts.Count == 0 ? SearchHelp : null);
+            };
+        }
+        _tray.Hotkeys.Pressed += action =>
+        {
+            if (_exitStarted) return;
+            if (action == OverlayHotkeyAction.Visibility) ToggleOverlay();
+            else ToggleOverlayInteraction();
+        };
+        if (!_tray.Hotkeys.TryReplace(_settings.OverlayVisibilityHotkey, _settings.OverlayInteractionHotkey, () => null, out var hotkeyError))
+        { OverlayNotice.Message = hotkeyError; OverlayNotice.IsOpen = true; }
         UpdateSortHeaders();
         ToolTipService.SetToolTip(NetworkValue, "选定网卡统计；与应用流量合计可能不同。");
         _ = _client.StartAsync();
@@ -137,9 +164,12 @@ public sealed partial class MainWindow : Window
         var snapshot = frame.Snapshot;
         if (_latest is { } previous && snapshot.Timestamp < previous.Timestamp) _nextReorder = default;
         _latest = snapshot;
+        ProcessActions.PruneEfficiencyTargets();
         if (_hidden) { UpdateCollectionState(); return; }
         if (_paused) { UpdateCollectionState(); return; }
         Render();
+        if (_endpointQuery is not null && !_endpointBusy && DateTimeOffset.UtcNow - _lastEndpointQuery >= TimeSpan.FromSeconds(3))
+            _ = QueryEndpointsAsync();
     }
 
     private void Render()
@@ -165,6 +195,14 @@ public sealed partial class MainWindow : Window
         var systemHistory = _live.SystemHistory();
         CpuChart.SetPoints(systemHistory.Select(p => (p.Timestamp, p.Cpu)), snapshot.Timestamp);
         GpuChart.SetPoints(systemHistory.Select(p => (p.Timestamp, p.Gpu)), snapshot.Timestamp);
+        foreach (var (chart, metric) in new[] { (CpuChart, StatisticMetric.Cpu), (GpuChart, StatisticMetric.Gpu),
+            (DownloadChart, StatisticMetric.Download), (UploadChart, StatisticMetric.Upload),
+            (DiskReadChart, StatisticMetric.DiskRead), (DiskWriteChart, StatisticMetric.DiskWrite) })
+        {
+            var attribution = systemHistory.Where(p => p.Timestamp <= snapshot.Timestamp).Select(p => p.Metrics[metric]).ToArray();
+            chart.SetAttributions(attribution);
+            chart.SetPoints(attribution.Select(a => (a.Timestamp, a.SystemValue)), snapshot.Timestamp);
+        }
         MemoryValue.Text = Display.Bytes(system.TotalMemoryBytes - system.AvailableMemoryBytes);
         MemoryHint.Text = $"共 {Display.Bytes(system.TotalMemoryBytes)} · 已使用";
         MemoryBar.Value = system.TotalMemoryBytes > 0 ? 100.0 * (system.TotalMemoryBytes - system.AvailableMemoryBytes) / system.TotalMemoryBytes : 0;
@@ -193,18 +231,29 @@ public sealed partial class MainWindow : Window
         var hidden = _software.Count(s => s.Software.Category == SoftwareCategory.WindowsSystem);
         IEnumerable<SoftwareSample> filtered = _software;
         if (HideSystemToggle.IsOn) filtered = filtered.Where(s => s.Software.Category != SoftwareCategory.WindowsSystem);
-        if (query.Length > 0) filtered = filtered.Where(s => s.Software.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+        if (_endpointQuery is not null)
+            filtered = filtered.Where(s => s.Processes.Any(p => _endpointResult?.Matches.ContainsKey(p.Identity) == true));
+        else if (query.Length > 0) filtered = filtered.Where(s => s.Software.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
             (s.Software.FilePath?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false) || s.Processes.Any(p =>
-                p.Software.ProcessName.Contains(query, StringComparison.OrdinalIgnoreCase) || p.Identity.Pid.ToString().Contains(query)));
+                p.Software.ProcessName.Contains(query, StringComparison.OrdinalIgnoreCase) || p.Identity.Pid.ToString().Contains(query) ||
+                ProcessContextPresentation.Matches(p, query)));
         if (_filter == "network") filtered = filtered.Where(s => (s.DownloadBytesPerSecond ?? 0) + (s.UploadBytesPerSecond ?? 0) >= 1);
         if (_filter == "gpu") filtered = filtered.Where(s => s.GpuPercent > 0);
         var positions = _rows.Where(r => !r.IsChild).Select((r, index) => (r.Key, index))
             .ToDictionary(p => p.Key, p => p.index, StringComparer.OrdinalIgnoreCase);
+        var presentations = _rows.Where(r => !r.IsChild).ToDictionary(r => r.Key, StringComparer.OrdinalIgnoreCase);
+        foreach (var sample in _software)
+            if (presentations.TryGetValue(sample.Key, out var existing))
+                existing.ObservePresentation(sample, _displayedFrame!.Snapshot.Timestamp, _displayedFrame.Snapshot.IntervalSeconds);
+        double? Presented(SoftwareSample sample, StatisticMetric metric) => presentations.TryGetValue(sample.Key, out var row)
+            ? row.DisplayValue(metric) : ProcessMetricAvailability.Value(sample, metric);
         static double? Rounded(double? value) => value is { } number ? Math.Round(number, 1) : null;
         Func<SoftwareSample, double?> selector = _sort switch
         {
-            "gpu" => s => Rounded(s.GpuPercent), "memory" => s => s.PrivateWorkingSetBytes, "down" => s => s.DownloadBytesPerSecond,
-            "up" => s => s.UploadBytesPerSecond, "disk" => s => s.DiskReadBytesPerSecond + s.DiskWriteBytesPerSecond, _ => s => Rounded(s.CpuPercent)
+            "gpu" => s => Rounded(Presented(s, StatisticMetric.Gpu)), "memory" => s => Presented(s, StatisticMetric.Memory),
+            "down" => s => Presented(s, StatisticMetric.Download), "up" => s => Presented(s, StatisticMetric.Upload),
+            "disk" => s => Presented(s, StatisticMetric.DiskRead) + Presented(s, StatisticMetric.DiskWrite),
+            _ => s => Rounded(Presented(s, StatisticMetric.Cpu))
         };
         var sorted = _sort == "name" ? (_descending ? filtered.OrderByDescending(s => s.Software.DisplayName) : filtered.OrderBy(s => s.Software.DisplayName)) :
             _descending ? filtered.OrderBy(s => selector(s) is null).ThenByDescending(selector).ThenBy(s => positions.GetValueOrDefault(s.Key, int.MaxValue)).ThenBy(s => s.Key) :
@@ -240,7 +289,11 @@ public sealed partial class MainWindow : Window
                 }
             }
             else { row = new SoftwareRow(value.Key, value.Software, value.Process); _rows.Insert(i, row); }
-            row.Update(value.Software, value.Process, _expanded.Contains(value.Software.Key));
+            row.SetEndpointSummary(_endpointQuery is null || _endpointResult is null ? [] :
+                (value.Process is { } process ? new[] { process } : value.Software.Processes)
+                    .SelectMany(p => _endpointResult.Matches.GetValueOrDefault(p.Identity) ?? []));
+            row.Update(value.Software, value.Process, _expanded.Contains(value.Software.Key),
+                _displayedFrame?.Snapshot.Timestamp, _displayedFrame?.Snapshot.IntervalSeconds ?? 1);
         }
         if (orderChanged)
         {
@@ -250,9 +303,12 @@ public sealed partial class MainWindow : Window
         var active = _software.Select(s => s.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         _expanded.RemoveWhere(key => !active.Contains(key));
         CountLabel.Text = $"{items.Length} 个应用" + (HideSystemToggle.IsOn ? $" · 已隐藏 {hidden} 项" : "");
+        if (_endpointQuery is not null) CountLabel.Text += " · " + (_endpointBusy ? "端点查询中…" : _endpointResult?.Description ?? "端点查询未完成");
         EmptyState.Visibility = _rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         var displayed = _displayedFrame?.Snapshot;
         EmptyLabel.Text = displayed is null ? "等待第一份采集数据…" : "没有匹配的应用";
+        if (_endpointQuery is not null) EmptyLabel.Text = _endpointBusy ? "正在查询 TCP / UDP 端点…" :
+            _endpointResult is { } result && (result.UnavailableTables.Count > 0 || result.Limited) ? "查询结果不完整，详见列表上方提示" : "没有匹配的端点";
         if (_filter == "network" && displayed?.Capabilities.GetValueOrDefault("network") is { State: not MetricState.Ready } network)
             EmptyLabel.Text = network.State == MetricState.PermissionRequired ? "启用增强采集后，可以筛选正在联网的应用。" : network.Message;
         if (_filter == "gpu" && displayed?.Capabilities.GetValueOrDefault("gpu") is { State: not MetricState.Ready } gpu)
@@ -274,6 +330,7 @@ public sealed partial class MainWindow : Window
             DetailName.Text = "应用数据不可用"; DetailSubtitle.Text = "请重新选择应用"; DetailIcon.Source = null;
             DetailCpu.Text = DetailGpu.Text = DetailVram.Text = DetailNetwork.Text = "—";
             DetailPath.Text = DetailClassification.Text = DetailProcesses.Text = "";
+            EfficiencyButton.IsEnabled = false;
             DetailCpuChart.SetPoints([], DateTimeOffset.Now); DetailGpuChart.SetPoints([], DateTimeOffset.Now);
             DetailDownloadChart.SetPoints([], DateTimeOffset.Now); DetailUploadChart.SetPoints([], DateTimeOffset.Now);
             UpdateConnectionDetails(); return;
@@ -287,7 +344,11 @@ public sealed partial class MainWindow : Window
         DetailNetwork.Text = $"↓ {Display.Rate(item.DownloadBytesPerSecond)}    ↑ {Display.Rate(item.UploadBytesPerSecond)}";
         DetailPath.Text = item.Software.FilePath ?? "路径不可访问";
         DetailClassification.Text = $"{SoftwareRow.CategoryName(item.Software.Category)} · {item.Software.ClassificationReason}";
-        DetailProcesses.Text = string.Join("\n", item.Processes.Select(p => $"{p.Software.ProcessName} · PID {p.Identity.Pid}"));
+        DetailProcesses.Text = string.Join("\n", item.Processes.Select(p => $"{p.Software.ProcessName} · PID {p.Identity.Pid}" +
+            (ProcessContextPresentation.Describe(p) is { Length: > 0 } context ? "\n" + context : "")));
+        if (item.Processes.Any(p => p.Context?.Services.Count > 0)) DetailProcesses.Text += "\n" + ProcessContextPresentation.ServiceNotice;
+        EfficiencyButton.IsEnabled = displayed is not null && item.Processes.Any(ProcessActions.CanChangeEfficiency);
+        EfficiencyButton.Content = item.Processes.Any(p => ProcessActions.IsEfficiencyEnabled(p.Identity)) ? "关闭效能模式（EcoQoS）" : "开启效能模式（EcoQoS）";
         var end = _detailObservedAt;
         var history = _live.History.Get(item.Key);
         DetailCpuChart.SetPoints(history.Select(p => (p.Timestamp, p.CpuPercent)), end);
@@ -384,11 +445,64 @@ public sealed partial class MainWindow : Window
         _detailObservedAt = _displayedFrame?.Snapshot.Timestamp ?? DateTimeOffset.Now;
         DetailPanel.Visibility = Visibility.Visible; UpdateDetail();
     }
+    private void SelectContributor(SpikeContributor contributor)
+    {
+        var sample = _software.FirstOrDefault(s => s.Key == contributor.Key);
+        if (sample is null)
+        {
+            Navigate(true);
+            _statisticsView?.FindContributor(contributor.Name);
+            return;
+        }
+        SearchBox.Text = sample.Software.DisplayName;
+        if (sample.Software.Category == SoftwareCategory.WindowsSystem) HideSystemToggle.IsOn = false;
+        _selectedKey = sample.Key; _detailSample = sample;
+        _detailObservedAt = _displayedFrame?.Snapshot.Timestamp ?? DateTimeOffset.Now;
+        DetailPanel.Visibility = Visibility.Visible; UpdateDetail();
+    }
     private void Expand_Click(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string key }) { if (!_expanded.Add(key)) _expanded.Remove(key); RefreshRows(); }
     }
-    private void Search_Changed(object sender, TextChangedEventArgs e) { if (_ready) RefreshRows(); }
+    private void Search_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (!_ready) return;
+        _endpointRevision++; _endpointSearch.Cancel(); _endpointResult = null; _endpointBusy = false;
+        EndpointQuery.TryParse(SearchBox.Text, out _endpointQuery);
+        if (_endpointQuery is not null) _ = QueryEndpointsAsync();
+        RefreshRows();
+    }
+    private async Task QueryEndpointsAsync()
+    {
+        if (_endpointQuery is not { } query || _exitStarted || _hidden || _statisticsSelected) return;
+        long revision = ++_endpointRevision;
+        string text = SearchBox.Text;
+        _endpointBusy = true; _lastEndpointQuery = DateTimeOffset.UtcNow;
+        try
+        {
+            var identities = _software.SelectMany(s => s.Processes).Select(p => p.Identity).Distinct().ToArray();
+            var result = await _endpointSearch.QueryAsync(query, identities);
+            if (revision != _endpointRevision || _exitStarted || SearchBox.Text != text) return;
+            _endpointResult = result;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            if (revision == _endpointRevision)
+                _endpointResult = new(DateTimeOffset.Now, new Dictionary<ProcessIdentity, IReadOnlyList<ProcessConnection>>(), 0, [error.Message], false);
+        }
+        finally
+        {
+            if (revision == _endpointRevision)
+            {
+                _endpointBusy = false;
+                if (!_exitStarted && !_hidden) RefreshRows();
+            }
+        }
+    }
+    private void SuspendEndpointSearch()
+    {
+        _endpointRevision++; _endpointSearch.Cancel(); _endpointBusy = false;
+    }
     private void HideSystem_Toggled(object sender, RoutedEventArgs e) { if (!_ready) return; _settings.HideSystem = HideSystemToggle.IsOn; _settings.Save(); _statisticsView?.SetHideSystem(_settings.HideSystem); if (!_statisticsSelected) RefreshRows(); }
     private void Filter_Click(object sender, RoutedEventArgs e)
     {
@@ -446,6 +560,10 @@ public sealed partial class MainWindow : Window
         Item("复制路径", () => { var data = new DataPackage(); data.SetText(path!); Clipboard.SetContent(data); }, path is not null);
         Item("文件属性", () => ProcessActions.Properties(path), path is not null);
         menu.Items.Add(new MenuFlyoutSeparator());
+        var efficiencyTargets = row.Process is { } one ? new[] { one } : row.Sample.Processes.ToArray();
+        bool disableEfficiency = efficiencyTargets.Any(p => ProcessActions.IsEfficiencyEnabled(p.Identity));
+        Item(disableEfficiency ? "关闭效能模式（EcoQoS）" : "开启效能模式（EcoQoS）",
+            () => ChangeEfficiency(efficiencyTargets, !disableEfficiency), efficiencyTargets.Any(ProcessActions.CanChangeEfficiency));
         var terminate = new MenuFlyoutItem { Text = row.IsChild ? "结束此进程…" : $"结束应用（{row.Sample.Processes.Count} 个进程）…", IsEnabled = row.Sample.Software.Category != SoftwareCategory.WindowsSystem };
         terminate.Click += async (_, _) => await TerminateAsync(row);
         menu.Items.Add(terminate);
@@ -472,6 +590,27 @@ public sealed partial class MainWindow : Window
         }
         finally { _dialogOpen = false; }
     }
+    private void Efficiency_Click(object sender, RoutedEventArgs e)
+    {
+        if (_detailSample is not { } sample) return;
+        ChangeEfficiency(sample.Processes, !sample.Processes.Any(p => ProcessActions.IsEfficiencyEnabled(p.Identity)));
+    }
+    private void ChangeEfficiency(IReadOnlyList<ProcessSample> targets, bool enabled)
+    {
+        var failures = new List<string>();
+        int changed = 0;
+        foreach (var target in targets)
+        {
+            if (!enabled && !ProcessActions.IsEfficiencyEnabled(target.Identity)) continue;
+            try { ProcessActions.SetEfficiency(target, enabled); changed++; }
+            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+            { failures.Add($"PID {target.Identity.Pid}: {error.Message}"); }
+        }
+        ProcessActionNotice.Message = $"已{(enabled ? "开启" : "还原")} {changed} 个进程。" + string.Join(" · ", failures);
+        ProcessActionNotice.Severity = failures.Count == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
+        ProcessActionNotice.IsOpen = true;
+        UpdateDetail();
+    }
     private async void RunAction(Action action)
     {
         try { action(); }
@@ -489,13 +628,13 @@ public sealed partial class MainWindow : Window
     {
         if (StartupRegistration.ShouldHideOnLaunch(arguments, _tray.IsAvailable))
         {
-            _hidden = true;
+            _hidden = true; _live.PresentationEnabled = false;
             AppWindow.Hide();
         }
         else { Activate(); UpdateTitleBar(); }
         if (_settings.ShowOverlay) ToggleOverlay();
     }
-    private void ShowMain() { _hidden = false; AppWindow.Show(); if (AppWindow.Presenter is OverlappedPresenter p) p.Restore(); Activate(); UpdateTitleBar(); _statisticsView?.SetActive(_statisticsSelected); Render(); }
+    private void ShowMain() { _hidden = false; _receivedFrame = _live.EnsurePresentation() ?? _receivedFrame; AppWindow.Show(); if (AppWindow.Presenter is OverlappedPresenter p) p.Restore(); Activate(); UpdateTitleBar(); _statisticsView?.SetActive(_statisticsSelected); Render(); }
     private void ToggleOverlay()
     {
         if (_overlay?.IsVisible == true) { _overlay.HideOverlay(); return; }
@@ -545,6 +684,19 @@ public sealed partial class MainWindow : Window
         _tray.CanRestoreOverlayInteraction = false;
         _settings.Save();
     }
+    private void ToggleOverlayInteraction()
+    {
+        if (_overlay?.IsClickThrough == true || _settings.OverlayClickThrough) RestoreOverlayInteraction();
+        else
+        {
+            _settings.OverlayClickThrough = true;
+            _overlayInteractionFallback = !_tray.IsAvailable;
+            _overlay?.SetInteractionFallback(_overlayInteractionFallback);
+            _overlay?.ApplyAppearance(out _);
+            _settings.Save();
+        }
+        if (_overlay?.IsVisible != true) ToggleOverlay();
+    }
     private void TrayAvailabilityChanged(bool available)
     {
         if (available || _exitStarted) return;
@@ -559,7 +711,17 @@ public sealed partial class MainWindow : Window
         _statisticsView?.SetActive(false);
         StatusLabel.Text = "正在保存统计…";
         await _sessionEnd.FinishAsync();
-        _exiting = true; _overlay?.Close(); _tray.Dispose(); Close(); Application.Current.Exit();
+        _exiting = true; CompleteWindowExit(); Close(); Application.Current.Exit();
+    }
+    private bool _windowsReleased;
+    private void CompleteWindowExit()
+    {
+        if (_windowsReleased) return;
+        _windowsReleased = true;
+        var overlay = _overlay;
+        _overlay = null;
+        try { overlay?.CloseForExit(); }
+        finally { _tray.Dispose(); }
     }
     private static void LogSaveError(string message)
     {
@@ -572,7 +734,7 @@ public sealed partial class MainWindow : Window
         // Cancel selection/capture first and retain only the independent writer to drain.
         _exportDrain = _statisticsView?.StopForExit() is { } writer
             ? ObserveExportExitAsync(writer) : Task.CompletedTask;
-        foreach (Action cleanup in new Action[] { _connections.Dispose, _client.Dispose, () => _overlay?.PrepareForExit() })
+        foreach (Action cleanup in new Action[] { _connections.Dispose, _endpointSearch.Dispose, _client.Dispose, () => _overlay?.PrepareForExit() })
         {
             try { cleanup(); }
             catch (Exception error) when (error is not OutOfMemoryException) { LogSaveError(error.ToString()); }
@@ -591,7 +753,12 @@ public sealed partial class MainWindow : Window
         // Serialize settings on the UI thread, then write/drain without blocking it.
         var save = _settings.SaveAsync();
         var export = _exportDrain;
-        try { await _statistics.DisposeAsync().ConfigureAwait(false); }
+        try
+        {
+            await _client.DrainAsync().ConfigureAwait(false);
+            ProcessActions.RestoreEfficiencyTargets(LogSaveError);
+            await _statistics.DisposeAsync().ConfigureAwait(false);
+        }
         finally
         {
             // A statistics failure must not let ExitApp terminate an unfinished settings write.
@@ -852,6 +1019,11 @@ public sealed partial class MainWindow : Window
             var opacity = new Slider { Header = "悬浮条背景不透明度", Minimum = 20, Maximum = 100, StepFrequency = 5, Value = Math.Clamp(_settings.OverlayOpacity * 100, 20, 100), TickFrequency = 20 };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(opacity, "OverlayOpacitySlider");
             panel.Children.Add(overlayPreset); panel.Children.Add(clickThrough); panel.Children.Add(opacity);
+            var visibilityHotkey = new TextBox { Header = "显示 / 隐藏悬浮条热键", Text = _settings.OverlayVisibilityHotkey, PlaceholderText = "留空禁用，例如 Ctrl+Alt+G" };
+            var interactionHotkey = new TextBox { Header = "切换穿透 / 恢复交互热键", Text = _settings.OverlayInteractionHotkey, PlaceholderText = "留空禁用，例如 Ctrl+Alt+I" };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(visibilityHotkey, "OverlayVisibilityHotkey");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(interactionHotkey, "OverlayInteractionHotkey");
+            panel.Children.Add(visibilityHotkey); panel.Children.Add(interactionHotkey);
             panel.Children.Add(new TextBlock { Text = "可从托盘菜单“恢复悬浮条交互”退出穿透。穿透时使用半透明底色；恢复交互后使用 Acrylic，滑块调整背景浓度，文字保持清晰。", TextWrapping = TextWrapping.Wrap, FontSize = 12, Style = (Style)Application.Current.Resources["Muted"] });
             panel.Children.Add(new TextBlock { Text = "刷新频率：1 秒\n趋势保留：60 秒\n进程内存：私有工作集\n增强采集仅提升采集器权限", TextWrapping = TextWrapping.Wrap, FontSize = 12 });
             var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, Title = "设置", Content = new ScrollViewer { Content = panel, HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 580 }, PrimaryButtonText = "保存", CloseButtonText = "取消" };
@@ -872,23 +1044,30 @@ public sealed partial class MainWindow : Window
                 var previousClickThrough = _settings.OverlayClickThrough;
                 var previousOpacity = _settings.OverlayOpacity;
                 var previousOverlayPreset = _settings.OverlayPreset;
+                var previousVisibilityHotkey = _settings.OverlayVisibilityHotkey;
+                var previousInteractionHotkey = _settings.OverlayInteractionHotkey;
+                _settings.OverlayVisibilityHotkey = visibilityHotkey.Text.Trim();
+                _settings.OverlayInteractionHotkey = interactionHotkey.Text.Trim();
                 _settings.Theme = theme.SelectedIndex switch { 1 => "Light", 2 => "Dark", _ => "System" };
                 _settings.CloseToTray = tray.IsOn;
                 _settings.OverlayClickThrough = clickThrough.IsOn;
                 _settings.OverlayOpacity = opacity.Value / 100;
                 _settings.OverlayPreset = overlayPreset.SelectedIndex switch
                 { 0 => OverlayPreset.Network, 2 => OverlayPreset.Memory, 3 => OverlayPreset.All, _ => OverlayPreset.Standard };
-                if (!_settings.TrySave(out var error))
+                if (!_tray.Hotkeys.TryReplace(_settings.OverlayVisibilityHotkey, _settings.OverlayInteractionHotkey,
+                    () => _settings.TrySave(out var saveError) ? null : saveError, out var error))
                 {
                     _settings.Theme = previousTheme;
                     _settings.CloseToTray = previousCloseToTray;
                     _settings.OverlayClickThrough = previousClickThrough;
                     _settings.OverlayOpacity = previousOpacity;
                     _settings.OverlayPreset = previousOverlayPreset;
+                    _settings.OverlayVisibilityHotkey = previousVisibilityHotkey;
+                    _settings.OverlayInteractionHotkey = previousInteractionHotkey;
                     args.Cancel = true;
                     startupNotice.Title = "设置未完全保存";
                     startupNotice.Severity = InfoBarSeverity.Error;
-                    startupNotice.Message = (startup.IsEnabled ? "开机启动设置已应用；" : "") + $"外观和关闭行为保存失败：{error}";
+                    startupNotice.Message = (startup.IsEnabled ? "开机启动设置已应用；" : "") + $"设置未保存，原热键继续生效：{error}";
                     startupNotice.IsOpen = true;
                     return;
                 }

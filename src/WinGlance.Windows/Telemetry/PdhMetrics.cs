@@ -14,6 +14,8 @@ internal sealed partial class PdhMetrics : IDisposable
     private nint _query;
     private readonly Dictionary<string, nint> _counters = [];
     private bool _primed;
+    private bool _processV2Confirmed;
+    [DllImport("pdh.dll")] private static extern uint PdhRemoveCounter(nint counter);
 
     public PdhMetrics()
     {
@@ -54,7 +56,13 @@ internal sealed partial class PdhMetrics : IDisposable
         if (status == 0)
         {
             var ids = Read("pidV2", omitAmbiguous: true).Values;
-            usingProcessV2 = ids.Count > 0;
+            usingProcessV2 = _processV2Confirmed || ids.Values.Any(id => id > 0 && id <= int.MaxValue);
+            if (usingProcessV2 && !_processV2Confirmed)
+            {
+                _processV2Confirmed = true;
+                foreach (string legacy in new[] { "pid", "working" })
+                    if (_counters.Remove(legacy, out var counter)) PdhRemoveCounter(counter);
+            }
             if (!usingProcessV2) ids = Read("pid", omitAmbiguous: true).Values;
             foreach (var item in Read(usingProcessV2 ? "workingV2" : "working", omitAmbiguous: true).Values)
                 if (ids.TryGetValue(item.Key, out var id) && id > 0 && id <= int.MaxValue)

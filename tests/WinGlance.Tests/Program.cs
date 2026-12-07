@@ -2,9 +2,20 @@ using WinGlance.Core;
 using WinGlance.Windows.Identity;
 using WinGlance.App.Services;
 
+DiagnosticIsolation.Ensure();
 if (args.Contains("--action-target"))
 {
     Thread.Sleep(TimeSpan.FromSeconds(30));
+    return;
+}
+
+if (args.Contains("--eco-target"))
+{
+    if (!AppPaths.IsDiagnostic) throw new InvalidOperationException("Missing diagnostic isolation.");
+    using var owned = System.Diagnostics.Process.GetCurrentProcess();
+    owned.PriorityClass = System.Diagnostics.ProcessPriorityClass.BelowNormal;
+    Console.WriteLine("ready");
+    Console.ReadLine();
     return;
 }
 
@@ -18,6 +29,12 @@ void Check(bool condition, string message)
 SoftwareIdentity Identity(string key = "browser") => new(key, "浏览器", "browser", @"C:\Apps\browser.exe", null, SoftwareCategory.Application, "test");
 ProcessSample MakeProcess(int pid, double? cpu, IReadOnlyDictionary<string, double>? gpu = null, long start = 1) => new(
     new(pid, start), Identity(), cpu, 100, 20, 30, 40, 50, gpu ?? new Dictionary<string, double>(), 60, 70);
+
+Batch1Regression.Run(Check);
+await ProtocolRegression.Run(Check);
+EfficiencyRegression.Run(Check);
+ParentCacheRegression.Run(Check);
+if (args.Contains("--windows-smoke")) EfficiencyRegression.Native(Check);
 
 var processes = new[]
 {

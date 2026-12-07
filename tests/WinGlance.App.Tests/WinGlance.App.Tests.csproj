@@ -4,6 +4,10 @@
     <TargetFramework>net10.0</TargetFramework>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../DiagnosticIsolation.cs" Link="DiagnosticIsolation.cs" />
+    <Compile Include="../../src/WinGlance.App/Services/MetricPresentation.cs" Link="MetricPresentation.cs" />
+    <Compile Include="../../src/WinGlance.App/Services/SingleInstance.cs" Link="SingleInstance.cs" />
+    <Compile Include="../../src/WinGlance.App/Services/ErrorLog.cs" Link="ErrorLog.cs" />
     <ProjectReference Include="../../src/WinGlance.Core/WinGlance.Core.csproj" />
     <ProjectReference Include="../../src/WinGlance.Statistics/WinGlance.Statistics.csproj" />
     <Compile Include="../../src/WinGlance.App/Services/CollectorClient.cs" Link="CollectorClient.cs" />
@@ -14,9 +18,13 @@
     <Compile Include="../../src/WinGlance.App/Services/ProcessPresentation.cs" Link="ProcessPresentation.cs" />
     <Compile Include="../../src/WinGlance.App/Services/OverviewSelection.cs" Link="OverviewSelection.cs" />
     <Compile Include="../../src/WinGlance.App/Services/OverlayPlacement.cs" Link="OverlayPlacement.cs" />
+    <Compile Include="../../src/WinGlance.App/Services/OverlayHotkeys.cs" Link="OverlayHotkeys.cs" />
+    <Compile Include="../../src/WinGlance.App/Services/DesktopWorkAreas.cs" Link="DesktopWorkAreas.cs" />
     <Compile Include="../../src/WinGlance.App/Services/ClickThroughOverlay.cs" Link="ClickThroughOverlay.cs" />
     <Compile Include="../../src/WinGlance.App/Services/LiveSnapshotStore.cs" Link="LiveSnapshotStore.cs" />
     <Compile Include="../../src/WinGlance.App/Services/IpHelperConnections.cs" Link="IpHelperConnections.cs" />
+    <Compile Include="../../src/WinGlance.App/Services/IpHelperEndpointSearch.cs" Link="IpHelperEndpointSearch.cs" />
+    <Compile Include="../../src/WinGlance.App/Services/EndpointSearch.cs" Link="EndpointSearch.cs" />
     <Compile Include="../../src/WinGlance.App/Services/ConnectionDetailsMonitor.cs" Link="ConnectionDetailsMonitor.cs" />
     <Compile Include="../../src/WinGlance.App/Services/ConnectionDetailsPresentation.cs" Link="ConnectionDetailsPresentation.cs" />
     <Compile Include="../../src/WinGlance.App/Services/EndpointCandidates.cs" Link="EndpointCandidates.cs" />

@@ -8,7 +8,7 @@ namespace WinGlance.Windows.Identity;
 
 /// <summary>Returns immediate identities while a bounded worker resolves expensive file metadata.</summary>
 [SupportedOSPlatform("windows")]
-public sealed class ProcessIdentityResolver : IProcessIdentityResolver, IDisposable
+public sealed class ProcessIdentityResolver : IProcessIdentityResolver, IProcessContextResolver, IDisposable
 {
     private const int MaximumEntries = 1024;
     private readonly object _gate = new();
@@ -19,7 +19,11 @@ public sealed class ProcessIdentityResolver : IProcessIdentityResolver, IDisposa
     private readonly Thread _worker;
     private readonly TimeProvider _timeProvider;
     private readonly string _windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-    private HashSet<int> _serviceProcesses = [];
+    private Dictionary<int, IReadOnlyList<HostedService>> _serviceProcesses = [];
+    private Dictionary<ProcessIdentity, IReadOnlyList<HostedService>> _provenHosts = [];
+    private Dictionary<int, ParentProcessReader.Entry> _parents = [];
+    private readonly ParentProcessReader.Cache _parentContexts = new();
+    private IReadOnlySet<ProcessIdentity>? _liveContextIdentities;
     private long _servicesReadUtcTicks;
     private bool _disposed;
 
@@ -55,7 +59,7 @@ public sealed class ProcessIdentityResolver : IProcessIdentityResolver, IDisposa
             }
         }
         bool isService;
-        lock (_gate) isService = startTimeUtcTicks > 0 && startTimeUtcTicks <= _servicesReadUtcTicks && _serviceProcesses.Contains(pid);
+        lock (_gate) isService = startTimeUtcTicks > 0 && startTimeUtcTicks <= _servicesReadUtcTicks && _serviceProcesses.ContainsKey(pid);
         var (category, reason) = IdentityPolicy.Classify(name, validPath, _windows, isService,
             microsoftSignatureVerified: metadata?.MicrosoftVerified == true);
         if (package is not null)
@@ -96,6 +100,34 @@ public sealed class ProcessIdentityResolver : IProcessIdentityResolver, IDisposa
         return package;
     }
 
+    public void SetLiveIdentities(IReadOnlySet<ProcessIdentity> identities)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _liveContextIdentities = identities;
+            _parentContexts.Retain(identities);
+        }
+    }
+
+    public ProcessContext? ResolveContext(ProcessIdentity identity)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return null;
+            long captured = _servicesReadUtcTicks;
+            IReadOnlyList<HostedService> services = identity.StartTimeUtcTicks > 0 && identity.StartTimeUtcTicks <= captured
+                ? _serviceProcesses.GetValueOrDefault(identity.Pid) ?? [] : [];
+            var parent = _parentContexts.Read(identity, _parents, captured, _liveContextIdentities);
+            return services.Count == 0 && parent is null ? null : new(services, parent);
+        }
+    }
+
+    internal IReadOnlyList<HostedService>? ProvenHostServices(ProcessIdentity identity)
+    {
+        lock (_gate) return _provenHosts.GetValueOrDefault(identity);
+    }
+
     private void ProcessQueue()
     {
         var initialized = CoInitializeEx(IntPtr.Zero, 2) >= 0;
@@ -107,8 +139,15 @@ public sealed class ProcessIdentityResolver : IProcessIdentityResolver, IDisposa
                 if (DateTime.UtcNow.Ticks - _servicesReadUtcTicks > TimeSpan.FromSeconds(15).Ticks)
                 {
                     var capturedAt = DateTime.UtcNow.Ticks;
+                    var before = new HashSet<ProcessIdentity>();
+                    foreach (var process in Process.GetProcessesByName("svchost"))
+                        using (process)
+                            if (ParentProcessReader.LiveGeneration(process.Id) is { } id) before.Add(id);
                     var services = ServiceProcessReader.Read();
-                    lock (_gate) { _serviceProcesses = services; _servicesReadUtcTicks = capturedAt; }
+                    var proven = before.Where(id => services.ContainsKey(id.Pid) && ParentProcessReader.LiveGeneration(id.Pid) == id)
+                        .ToDictionary(id => id, id => services[id.Pid]);
+                    var parents = ParentProcessReader.Read();
+                    lock (_gate) { _provenHosts = proven; _serviceProcesses = services; _parents = parents; _servicesReadUtcTicks = capturedAt; }
                 }
                 if (!_work.TryTake(out var work, 1000)) continue;
                 var checkedAt = UtcNow;
@@ -185,11 +224,12 @@ public sealed class ProcessIdentityResolver : IProcessIdentityResolver, IDisposa
 
     private static string? CanonicalPath(string? path)
     {
-        if (string.IsNullOrWhiteSpace(path)) return null;
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return null;
         try
         {
             var full = Path.GetFullPath(path);
-            return full.StartsWith("\\\\?\\", StringComparison.Ordinal) ? full[4..] : full;
+            if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + full[8..];
+            return full.StartsWith(@"\\?\", StringComparison.Ordinal) && full.Length > 6 && full[5] == ':' ? full[4..] : full;
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
     }
@@ -204,6 +244,9 @@ public sealed class ProcessIdentityResolver : IProcessIdentityResolver, IDisposa
             _metadata.Clear();
             _packages.Clear();
             _serviceProcesses.Clear();
+            _parents.Clear();
+            _parentContexts.Clear();
+            _liveContextIdentities = null;
             _queued.Clear();
         }
         // Shell extensions can be slow; do not block application shutdown indefinitely.

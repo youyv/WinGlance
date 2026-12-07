@@ -9,27 +9,17 @@ public sealed partial class StatisticsService
 {
     private DateTimeOffset _nextCatalogCleanup = DateTimeOffset.MinValue;
     private bool _catalogNeedsCleanup, _retryIconCleanup;
+    private long? _compactedCutoff;
+    private DateTime? _compactedDay;
+    internal int CompactionCount { get; private set; }
     private void Initialize()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_databasePath)!);
         _connection = new SqliteConnection(new SqliteConnectionStringBuilder
         { DataSource = _databasePath, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false, DefaultTimeout = 5 }.ToString());
         _connection.Open();
-        Execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
-        Execute("""
-            CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, started INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS sequences (collector TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS coverage (entity TEXT NOT NULL, metric INTEGER NOT NULL, finish INTEGER NOT NULL, PRIMARY KEY(entity,metric));
-            CREATE TABLE IF NOT EXISTS applications (id TEXT PRIMARY KEY, json TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS buckets (
-                session TEXT NOT NULL, day TEXT NOT NULL, kind INTEGER NOT NULL,
-                start INTEGER NOT NULL, finish INTEGER NOT NULL, entity TEXT NOT NULL, json TEXT NOT NULL,
-                PRIMARY KEY(session,day,kind,start,entity));
-            CREATE INDEX IF NOT EXISTS buckets_day ON buckets(kind,day,entity);
-            CREATE INDEX IF NOT EXISTS buckets_session ON buckets(session,kind,entity);
-            CREATE INDEX IF NOT EXISTS buckets_retention ON buckets(day,kind,session);
-            """);
+        Execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA journal_size_limit=4194304;");
+        InitializeSchema();
         using (var command = Command("INSERT OR IGNORE INTO sessions(id,started) VALUES($id,$started)"))
         { command.Parameters.AddWithValue("$id", _sessionId.ToString("N")); command.Parameters.AddWithValue("$started", _startedUtc.UtcTicks); command.ExecuteNonQuery(); }
         using (var command = Command("SELECT collector,sequence FROM sequences"))
@@ -38,9 +28,9 @@ public sealed partial class StatisticsService
         using (var command = Command("SELECT json FROM applications"))
         using (var reader = command.ExecuteReader())
             while (reader.Read()) if (JsonSerializer.Deserialize(reader.GetString(0), StatisticsJsonContext.Default.ApplicationEntry) is { } item) _applications[item.AppId] = item;
-        using (var command = Command("SELECT entity,metric,finish FROM coverage"))
-        using (var reader = command.ExecuteReader())
-            while (reader.Read()) _coverageEnds[(reader.GetString(0), (StatisticMetric)reader.GetInt32(1))] = reader.GetInt64(2);
+        LoadDictionaries();
+        LoadCoverage();
+        LoadLastSeen();
         _lastRecorded = ReadDate("lastRecorded"); _lastSaved = ReadDate("lastSaved"); _lastReset = ReadDate("lastReset");
         _resetCutoff = ReadDate("resetCutoff") ?? DateTimeOffset.MinValue;
         // A crash or a sharing violation can leave an icon after its catalog row was removed.
@@ -73,52 +63,70 @@ public sealed partial class StatisticsService
     private void FlushCore(string reason, long diagnosticId, long phaseStarted)
     {
         var saved = _clock.GetUtcNow();
+        long compactCutoff = saved.AddHours(-24).UtcTicks / TimeSpan.TicksPerHour * TimeSpan.TicksPerHour;
+        var compactDay = LocalDate(saved);
+        bool compact = _compactedCutoff is null || compactCutoff > _compactedCutoff || _compactedDay != compactDay;
+        bool cleanCatalog = _receivedLiveFrame && (_catalogNeedsCleanup || saved >= _nextCatalogCleanup);
+        if (_pending.Count == 0 && _changedApplications.Count == 0 && _dirtySequences.Count == 0 &&
+            _dirtyCoverage.Count == 0 && !_cohortDirty && !compact && !cleanCatalog)
+        {
+            if (_retryIconCleanup) CleanupOrphanIcons();
+            IdleMaintenance(saved);
+            return;
+        }
         using var transaction = _connection!.BeginTransaction();
-        FlushPhase("transaction", reason, diagnosticId, ref phaseStarted);
-        using var bucketRead = Command("SELECT json FROM buckets WHERE session=$session AND day=$day AND kind=$kind AND start=$start AND entity=$entity", transaction);
-        using var bucketWrite = Command("""
-            INSERT INTO buckets(session,day,kind,start,finish,entity,json)
-            VALUES($session,$day,$kind,$start,$finish,$entity,$json)
-            ON CONFLICT(session,day,kind,start,entity) DO UPDATE SET finish=excluded.finish,json=excluded.json
-            """, transaction);
-        // Publish cached totals only after commit, so a rollback can retry the same pending deltas.
-        var committed = new List<StoredBucket>(Math.Min(_pending.Count, StoredReadCacheLimit));
-        foreach (var item in _pending.Values)
+        WriteTransactions++;
+        List<string> removed;
+        List<StoredBucket> committed;
+        try
         {
-            var merged = MergeStored(item, transaction, bucketRead, bucketWrite);
-            if (committed.Count < StoredReadCacheLimit) committed.Add(merged);
-        }
-        FlushPhase("buckets", reason, diagnosticId, ref phaseStarted);
-        using (var command = Command("INSERT INTO applications(id,json) VALUES($id,$json) ON CONFLICT(id) DO UPDATE SET json=excluded.json", transaction))
-        {
-            var idParameter = command.Parameters.Add("$id", SqliteType.Text);
-            var jsonParameter = command.Parameters.Add("$json", SqliteType.Text);
-            command.Prepare();
-            foreach (var id in _changedApplications)
+            FlushPhase("transaction", reason, diagnosticId, ref phaseStarted);
+            using var facts = new FactWriter(this, transaction);
+            // Publish cached totals only after commit, so a rollback can retry the same pending deltas.
+            committed = new List<StoredBucket>(Math.Min(_pending.Count, StoredReadCacheLimit));
+            foreach (var item in _pending.Values)
             {
-                idParameter.Value = id; jsonParameter.Value = JsonSerializer.Serialize(_applications[id], StatisticsJsonContext.Default.ApplicationEntry);
-                command.ExecuteNonQuery();
+                var merged = facts.Write(item);
+                if (committed.Count < StoredReadCacheLimit) committed.Add(merged);
             }
+            FlushPhase("buckets", reason, diagnosticId, ref phaseStarted);
+            using (var command = Command("INSERT INTO applications(id,json) VALUES($id,$json) ON CONFLICT(id) DO UPDATE SET json=excluded.json", transaction))
+            {
+                var idParameter = command.Parameters.Add("$id", SqliteType.Text);
+                var jsonParameter = command.Parameters.Add("$json", SqliteType.Text);
+                command.Prepare();
+                foreach (var id in _changedApplications)
+                {
+                    facts.Entity(id);
+                    var entry = _applications[id];
+                    var metadata = new ApplicationMetadata(id, entry.Software, entry.FirstSeenUtc);
+                    idParameter.Value = id; jsonParameter.Value = JsonSerializer.Serialize(metadata, StatisticsJsonContext.Default.ApplicationMetadata);
+                    ApplicationWrites++;
+                    command.ExecuteNonQuery();
+                }
+            }
+            WriteSequences(transaction);
+            WriteCoverage(transaction);
+            WriteLastSeen(transaction, facts);
+            SetMeta("lastRecorded", _lastRecorded?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? "", transaction);
+            SetMeta("lastSaved", saved.UtcTicks.ToString(CultureInfo.InvariantCulture), transaction);
+            FlushPhase("metadata", reason, diagnosticId, ref phaseStarted);
+            if (compact)
+            {
+                Compact(transaction, facts, saved);
+                SetMeta("compactedCutoff", compactCutoff.ToString(CultureInfo.InvariantCulture), transaction);
+                SetMeta("compactedDay", DayNum(compactDay).ToString(CultureInfo.InvariantCulture), transaction);
+            }
+            FlushPhase("compact", reason, diagnosticId, ref phaseStarted);
+            removed = cleanCatalog ? PruneCatalog(transaction) : [];
+            FlushPhase("catalog", reason, diagnosticId, ref phaseStarted);
+            transaction.Commit();
+            facts.Committed();
         }
-        WriteSequences(transaction);
-        using (var command = Command("INSERT INTO coverage(entity,metric,finish) VALUES($entity,$metric,$finish) ON CONFLICT(entity,metric) DO UPDATE SET finish=excluded.finish", transaction))
-        {
-            var entity = command.Parameters.Add("$entity", SqliteType.Text);
-            var metric = command.Parameters.Add("$metric", SqliteType.Integer);
-            var finish = command.Parameters.Add("$finish", SqliteType.Integer);
-            command.Prepare();
-            foreach (var key in _dirtyCoverage)
-            { entity.Value = key.Entity; metric.Value = (int)key.Metric; finish.Value = _coverageEnds[key]; command.ExecuteNonQuery(); }
-        }
-        SetMeta("lastRecorded", _lastRecorded?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? "", transaction);
-        SetMeta("lastSaved", saved.UtcTicks.ToString(CultureInfo.InvariantCulture), transaction);
-        FlushPhase("metadata", reason, diagnosticId, ref phaseStarted);
-        Compact(transaction, saved);
-        FlushPhase("compact", reason, diagnosticId, ref phaseStarted);
-        bool cleanCatalog = _catalogNeedsCleanup || saved >= _nextCatalogCleanup;
-        var removed = cleanCatalog ? PruneCatalog(transaction) : [];
-        FlushPhase("catalog", reason, diagnosticId, ref phaseStarted);
-        transaction.Commit();
+        catch (SqliteException) { transaction.Rollback(); throw; }
+        _cohortDirty = false; _departed.Clear(); _dirtySequences.Clear(); Volatile.Write(ref _dirtySince, long.MinValue);
+        // Watermarks become visible only after commit; failed transactions retry cleanup.
+        if (compact) { _compactedCutoff = compactCutoff; _compactedDay = compactDay; CompactionCount++; }
         FlushPhase("commit", reason, diagnosticId, ref phaseStarted);
         _pending.Clear(); _changedApplications.Clear(); _dirtyCoverage.Clear(); _lastSaved = saved; _storageWarning = null;
         _storedReadCache.Clear(); _queryCache.Clear();
@@ -131,6 +139,7 @@ public sealed partial class StatisticsService
         if (cleanCatalog) CompleteCatalogCleanup(removed, saved);
         else if (_retryIconCleanup) CleanupOrphanIcons();
         FlushPhase("cache", reason, diagnosticId, ref phaseStarted);
+        if (_queuedSamples == 0) IdleMaintenance(saved);
     }
 
     private static void FlushPhase(string phase, string reason, long id, ref long started)
@@ -142,64 +151,69 @@ public sealed partial class StatisticsService
         started = System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
-    private StoredBucket MergeStored(StoredBucket item, SqliteTransaction transaction, SqliteCommand? sharedRead = null, SqliteCommand? sharedWrite = null)
-    {
-        var merged = new BucketData();
-        using var ownedRead = sharedRead is null ? Command("SELECT json FROM buckets WHERE session=$session AND day=$day AND kind=$kind AND start=$start AND entity=$entity", transaction) : null;
-        var read = sharedRead ?? ownedRead!;
-        if (_storedReadCache.TryGetValue(item.Key, out var cached)) merged.Merge(cached.Data);
-        else
-        {
-            BindKey(read, item.Key);
-            if (read.ExecuteScalar() is string json && JsonSerializer.Deserialize(json, StatisticsJsonContext.Default.BucketData) is { } previous) merged.Merge(previous);
-        }
-        merged.Merge(item.Data);
-        using var ownedWrite = sharedWrite is null ? Command("""
-            INSERT INTO buckets(session,day,kind,start,finish,entity,json)
-            VALUES($session,$day,$kind,$start,$finish,$entity,$json)
-            ON CONFLICT(session,day,kind,start,entity) DO UPDATE SET finish=excluded.finish,json=excluded.json
-            """, transaction) : null;
-        var write = sharedWrite ?? ownedWrite!;
-        BindKey(write, item.Key); Parameter(write, "$finish", item.End);
-        Parameter(write, "$json", JsonSerializer.Serialize(merged, StatisticsJsonContext.Default.BucketData)); write.ExecuteNonQuery();
-        return new(item.Key, item.End, merged);
-    }
-
-    private void Compact(SqliteTransaction transaction, DateTimeOffset now)
+    private void Compact(SqliteTransaction tx, FactWriter facts, DateTimeOffset now)
     {
         long hour = TimeSpan.TicksPerHour;
         long cutoff = now.AddHours(-24).UtcTicks / hour * hour;
-        var old = new List<StoredBucket>();
-        using (var read = Command("SELECT session,day,kind,start,finish,entity,json FROM buckets WHERE kind=300 AND finish<=$cutoff", transaction))
+        int latest = DayNum(LocalDate(new(cutoff, TimeSpan.Zero)));
+        var partitions = new List<(long Sid, int Day)>();
+        using (var command = Command("SELECT sid,day_num FROM session_days WHERE has_300=1 AND day_num<=$day", tx))
         {
-            read.Parameters.AddWithValue("$cutoff", cutoff);
-            using var reader = read.ExecuteReader();
-            while (reader.Read()) old.Add(ReadBucket(reader));
+            Parameter(command, "$day", latest);
+            using var reader = command.ExecuteReader();
+            while (reader.Read()) partitions.Add((reader.GetInt64(0), reader.GetInt32(1)));
         }
-        foreach (var group in old.GroupBy(item => new BucketKey(item.Key.Session, item.Key.Day, 3600, item.Key.Start / hour * hour, item.Key.Entity)))
+        foreach (var (sid, day) in partitions)
         {
-            var total = new BucketData();
-            foreach (var item in group) total.Merge(item.Data);
-            MergeStored(new(group.Key, group.Key.Start + hour, total), transaction);
+            var hours = new Dictionary<BucketKey, BucketData>();
+            using (var command = Command(FactSelect + " WHERE b.day_num=$day AND b.kind=300 AND b.sid=$sid AND b.finish<=$cutoff", tx))
+            {
+                Parameter(command, "$sid", sid); Parameter(command, "$day", day); Parameter(command, "$cutoff", cutoff);
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                {
+                    var item = ReadBucket(reader);
+                    var key = item.Key with { Kind = 3600, Start = item.Key.Start / hour * hour };
+                    if (!hours.TryGetValue(key, out var data)) hours[key] = data = new();
+                    data.Merge(item.Data);
+                }
+            }
+            foreach (var (key, data) in hours) facts.Write(new(key, key.Start + hour, data));
+            using var remove = Command("""
+                DELETE FROM bucket_rows WHERE day_num=$day AND kind=300 AND sid=$sid AND finish<=$cutoff;
+                UPDATE session_days SET has_300=0 WHERE sid=$sid AND day_num=$day AND NOT EXISTS
+                  (SELECT 1 FROM bucket_rows WHERE day_num=$day AND kind=300 AND sid=$sid);
+                """, tx);
+            Parameter(remove, "$day", day); Parameter(remove, "$sid", sid); Parameter(remove, "$cutoff", cutoff);
+            remove.ExecuteNonQuery();
         }
-        using (var delete = Command("DELETE FROM buckets WHERE kind=300 AND finish<=$cutoff", transaction))
-        { delete.Parameters.AddWithValue("$cutoff", cutoff); delete.ExecuteNonQuery(); }
-        string oldest = LocalDate(now).AddDays(-6).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        using (var delete = Command("DELETE FROM buckets WHERE day<$oldest AND (kind>0 OR session<>$session)", transaction))
-        {
-            delete.Parameters.AddWithValue("$oldest", oldest); delete.Parameters.AddWithValue("$session", _sessionId.ToString("N")); delete.ExecuteNonQuery();
-        }
+        using var purge = Command("""
+            DELETE FROM bucket_rows WHERE day_num<$oldest AND (kind>0 OR sid<>$sid);
+            DELETE FROM session_days WHERE day_num<$oldest AND NOT EXISTS
+                (SELECT 1 FROM bucket_rows WHERE bucket_rows.day_num=session_days.day_num AND kind=0 AND bucket_rows.sid=session_days.sid);
+            """, tx);
+        Parameter(purge, "$oldest", DayNum(LocalDate(now).AddDays(-6))); Parameter(purge, "$sid", _sessionSid);
+        purge.ExecuteNonQuery();
     }
 
     private List<string> PruneCatalog(SqliteTransaction transaction)
     {
         var removed = new List<string>();
-        using (var command = Command("SELECT id FROM applications WHERE id NOT IN (SELECT DISTINCT entity FROM buckets WHERE entity<>'@system')", transaction))
+        using (var command = Command("SELECT a.id FROM applications a JOIN entities e ON e.app_id=a.id WHERE NOT EXISTS(SELECT 1 FROM bucket_rows b WHERE b.eid=e.eid)", transaction))
         using (var reader = command.ExecuteReader())
             while (reader.Read()) if (!_running.Contains(reader.GetString(0))) removed.Add(reader.GetString(0));
-        using var delete = Command("DELETE FROM applications WHERE id=$id; DELETE FROM coverage WHERE entity=$id", transaction);
+        using var delete = Command("DELETE FROM applications WHERE id=$id; DELETE FROM coverage WHERE entity=$id; DELETE FROM entities WHERE app_id=$id", transaction);
         var idParameter = delete.Parameters.Add("$id", SqliteType.Text);
         foreach (var id in removed) { idParameter.Value = id; delete.ExecuteNonQuery(); }
+        if (removed.Count > 0)
+        {
+            // INTEGER PRIMARY KEY values can be reused. Remove retired eids from the
+            // durable cohort before any subsequent writer can allocate them again.
+            Execute("""
+                UPDATE last_seen_cohort SET eids=(SELECT json_group_array(value) FROM
+                    (SELECT j.value FROM json_each(last_seen_cohort.eids) j JOIN entities e ON e.eid=j.value ORDER BY j.value))
+                """, transaction);
+        }
         return removed;
     }
 
@@ -207,10 +221,10 @@ public sealed partial class StatisticsService
     {
         foreach (var id in removed)
         {
-            _applications.Remove(id); _iconChecks.Remove(id);
+            _applications.Remove(id); _entityIds.Remove(id); _cohort.Remove(id); _departed.Remove(id);
             _changedApplications.Remove(id);
-            foreach (var key in _coverageEnds.Keys.Where(key => key.Entity == id).ToArray())
-            { _coverageEnds.Remove(key); _dirtyCoverage.Remove(key); }
+            foreach (var metric in StatisticMetrics.All) _coverageEnds.Remove((id, metric));
+            _dirtyCoverage.Remove(id);
         }
         _catalogNeedsCleanup = false;
         _nextCatalogCleanup = now.AddDays(1);
@@ -223,9 +237,8 @@ public sealed partial class StatisticsService
         var directory = Path.Combine(Path.GetDirectoryName(_databasePath)!, "StatisticsIcons");
         try
         {
-            if (!Directory.Exists(directory)) return;
+            if (!Directory.Exists(directory) || StatisticsIcons.IsReparsePath(directory)) return;
             // This cache owns only its SHA-256-named PNGs; never traverse a junction or another directory.
-            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return;
             var retained = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in _applications.Values)
                 if (entry.Software.IconPath is { } icon) retained.Add(Path.GetFullPath(icon));
@@ -235,7 +248,8 @@ public sealed partial class StatisticsService
                 if (name.Length != 64 || !name.All(char.IsAsciiHexDigit) || retained.Contains(Path.GetFullPath(icon))) continue;
                 try
                 {
-                    if ((File.GetAttributes(icon) & FileAttributes.ReparsePoint) == 0) File.Delete(icon);
+                    if ((File.GetAttributes(icon) & FileAttributes.ReparsePoint) == 0)
+                    { File.Delete(icon); _icons.ForgetDestination(icon); }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _retryIconCleanup = true; }
             }
@@ -271,12 +285,13 @@ public sealed partial class StatisticsService
             apps.Add(new(id, entry.Software, total.ObservedSeconds, _running.Contains(id), entry.LastSeenUtc, total.SnapshotMetrics()));
         }
         var start = RangeStart(range, now);
+        var quality = system.System ?? new();
         var result = new StatisticsSnapshot(range, start, now, _sessionId, new(system.ObservedSeconds, system.SnapshotMetrics()),
             apps.OrderByDescending(app => app.ObservedSeconds).ThenBy(app => app.Software.DisplayName).ToArray(),
             includeTrend ? ReadTrend(context, SystemEntity) : [], _lastRecorded, _lastReset, Warning, _lastSaved,
-            !system.MemoryCapacityUnknown && system.MemoryCapacityMin == system.MemoryCapacityMax ? system.MemoryCapacityMin : null,
-            !system.GpuCapacityUnknown && system.GpuCapacityMin == system.GpuCapacityMax ? system.GpuCapacityMin : null,
-            string.Join(" / ", system.NetworkScopes.Order(StringComparer.Ordinal)), system.Quality());
+            !quality.MemoryCapacityUnknown && quality.MemoryCapacityMin == quality.MemoryCapacityMax ? quality.MemoryCapacityMin : null,
+            !quality.GpuCapacityUnknown && quality.GpuCapacityMin == quality.GpuCapacityMax ? quality.GpuCapacityMin : null,
+            string.Join(" / ", quality.NetworkScopes.Order(StringComparer.Ordinal)), quality.Quality());
         if (useCache) _queryCache[range] = result;
         return result;
     }
@@ -306,25 +321,40 @@ public sealed partial class StatisticsService
         string firstDay = LocalDate(now).AddDays(range == StatisticsRange.LastSevenDays ? -6 : 0).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         string lastDay = LocalDate(now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var items = new Dictionary<BucketKey, StoredBucket>();
-        string where = (days ? "kind=0" : "kind>0") + " AND " +
-            (range == StatisticsRange.CurrentSession ? "session=$session" : "day>=$first AND day<=$last") +
-            (entity is null ? "" : " AND entity=$entity");
-        using (var command = Command("SELECT session,day,kind,start,finish,entity,json FROM buckets WHERE " + where))
+        IEnumerable<int> partitions;
+        if (range == StatisticsRange.CurrentSession)
         {
-            if (range == StatisticsRange.CurrentSession) command.Parameters.AddWithValue("$session", _sessionId.ToString("N"));
-            else { command.Parameters.AddWithValue("$first", firstDay); command.Parameters.AddWithValue("$last", lastDay); }
-            if (entity is not null) command.Parameters.AddWithValue("$entity", entity);
-            using var reader = command.ExecuteReader();
-            while (reader.Read())
+            using var lookup = Command("SELECT day_num FROM session_days WHERE sid=$sid");
+            Parameter(lookup, "$sid", _sessionSid);
+            using var reader = lookup.ExecuteReader();
+            var numbers = new List<int>();
+            while (reader.Read()) numbers.Add(reader.GetInt32(0));
+            partitions = numbers;
+        }
+        else partitions = Enumerable.Range(DayNum(firstDay), DayNum(lastDay) - DayNum(firstDay) + 1);
+        long eid = entity is null ? -1 : _entityIds.GetValueOrDefault(entity, -1);
+        if (entity is null || eid >= 0)
+        {
+            string sql = SelectFacts(entity is not null) + " WHERE b.day_num=$day AND " + (days ? "b.kind=0" : "b.kind>0") +
+                (range == StatisticsRange.CurrentSession ? " AND b.sid=$sid" : "") + (entity is null ? "" : " AND b.eid=$eid");
+            using var command = Command(sql);
+            if (range == StatisticsRange.CurrentSession) Parameter(command, "$sid", _sessionSid);
+            if (entity is not null) Parameter(command, "$eid", eid);
+            foreach (int day in partitions)
             {
-                token.ThrowIfCancellationRequested();
-                var key = new BucketKey(reader.GetString(0), reader.GetString(1), reader.GetInt32(2), reader.GetInt64(3), reader.GetString(5));
-                if (!_storedReadCache.TryGetValue(key, out var item))
+                Parameter(command, "$day", day);
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
                 {
-                    item = new(key, reader.GetInt64(4), JsonSerializer.Deserialize(reader.GetString(6), StatisticsJsonContext.Default.BucketData) ?? new());
-                    if (_storedReadCache.Count < StoredReadCacheLimit) _storedReadCache[key] = item;
+                    token.ThrowIfCancellationRequested();
+                    var key = ReadKey(reader);
+                    if (!_storedReadCache.TryGetValue(key, out var item))
+                    {
+                        item = ReadBucket(reader);
+                        if (_storedReadCache.Count < StoredReadCacheLimit) _storedReadCache[key] = item;
+                    }
+                    items.Add(key, item);
                 }
-                items[item.Key] = item;
             }
         }
         foreach (var item in _pending.Values)
@@ -348,12 +378,14 @@ public sealed partial class StatisticsService
         string first = LocalDate(now).AddDays(range == StatisticsRange.LastSevenDays ? -6 : 0).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         string last = LocalDate(now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         using var transaction = _connection!.BeginTransaction();
-        using (var command = Command("DELETE FROM buckets WHERE " + (range == StatisticsRange.CurrentSession ? "session=$session" : "day>=$first AND day<=$last"), transaction))
+        using (var command = Command("DELETE FROM bucket_rows WHERE " + (range == StatisticsRange.CurrentSession ? "sid=$session" : "day_num>=$first AND day_num<=$last"), transaction))
         {
-            if (range == StatisticsRange.CurrentSession) command.Parameters.AddWithValue("$session", _sessionId.ToString("N"));
-            else { command.Parameters.AddWithValue("$first", first); command.Parameters.AddWithValue("$last", last); }
+            if (range == StatisticsRange.CurrentSession) command.Parameters.AddWithValue("$session", _sessionSid);
+            else { command.Parameters.AddWithValue("$first", DayNum(first)); command.Parameters.AddWithValue("$last", DayNum(last)); }
             command.ExecuteNonQuery();
         }
+        using (var clean = Command("DELETE FROM session_days WHERE NOT EXISTS (SELECT 1 FROM bucket_rows b WHERE b.day_num=session_days.day_num AND b.sid=session_days.sid)", transaction))
+            clean.ExecuteNonQuery();
         WriteSequences(transaction);
         SetMeta("lastReset", now.UtcTicks.ToString(CultureInfo.InvariantCulture), transaction);
         SetMeta("resetCutoff", now.UtcTicks.ToString(CultureInfo.InvariantCulture), transaction);
@@ -395,25 +427,26 @@ public sealed partial class StatisticsService
         do { result.Merge(values.Current); } while (values.MoveNext());
         return result;
     }
-    private static StoredBucket ReadBucket(SqliteDataReader reader) => new(
-        new(reader.GetString(0), reader.GetString(1), reader.GetInt32(2), reader.GetInt64(3), reader.GetString(5)),
-        reader.GetInt64(4), JsonSerializer.Deserialize(reader.GetString(6), StatisticsJsonContext.Default.BucketData) ?? new());
+    private const string FactColumns = "SELECT s.id,b.day_num,b.kind,b.start,b.finish,e.app_id,b.data FROM bucket_rows b";
+    private const string FactJoins = " JOIN sessions s USING(sid) JOIN entities e USING(eid)";
+    private const string FactSelect = FactColumns + FactJoins;
+    private static string SelectFacts(bool byEntity) => byEntity ? FactColumns + " INDEXED BY bucket_rows_entity" + FactJoins : FactSelect;
+    private static BucketKey ReadKey(SqliteDataReader reader) => new(reader.GetString(0), DayText(reader.GetInt32(1)),
+        reader.GetInt32(2), reader.GetInt64(3), reader.GetString(5));
+    private static StoredBucket ReadBucket(SqliteDataReader reader) => new(ReadKey(reader), reader.GetInt64(4),
+        BucketPayload.Decode(reader.GetString(6), reader.GetInt64(3), reader.GetInt64(4), reader.GetString(5) == SystemEntity));
 
     private SqliteCommand Command(string sql, SqliteTransaction? transaction = null)
     { var command = _connection!.CreateCommand(); command.CommandText = sql; command.Transaction = transaction; return command; }
-    private void Execute(string sql) { using var command = Command(sql); command.ExecuteNonQuery(); }
-    private static void BindKey(SqliteCommand command, BucketKey key)
-    {
-        Parameter(command, "$session", key.Session); Parameter(command, "$day", key.Day);
-        Parameter(command, "$kind", key.Kind); Parameter(command, "$start", key.Start);
-        Parameter(command, "$entity", key.Entity);
-    }
+    private void Execute(string sql, SqliteTransaction? tx = null) { using var command = Command(sql, tx); command.ExecuteNonQuery(); }
+    private long Scalar(string sql, SqliteTransaction? tx = null) { using var command = Command(sql, tx); return (long)command.ExecuteScalar()!; }
     private static void Parameter(SqliteCommand command, string name, object value)
     { if (command.Parameters.Contains(name)) command.Parameters[name].Value = value; else command.Parameters.AddWithValue(name, value); }
     private void WriteSequences(SqliteTransaction transaction)
     {
-        foreach (var (collector, sequence) in _sequences)
+        foreach (var collector in _dirtySequences)
         {
+            long sequence = _sequences[collector];
             using var command = Command("INSERT INTO sequences(collector,sequence) VALUES($id,$sequence) ON CONFLICT(collector) DO UPDATE SET sequence=excluded.sequence", transaction);
             command.Parameters.AddWithValue("$id", collector.ToString("N")); command.Parameters.AddWithValue("$sequence", sequence); command.ExecuteNonQuery();
         }

@@ -14,6 +14,7 @@ internal sealed class MetricTotal
     public double ValidSeconds { get; set; }
     public double? Peak { get; set; }
     public DateTimeOffset? PeakUtc { get; set; }
+    public SpikeAttribution? Attribution { get; set; }
     public long? Bytes { get; set; }
     public long? CpuTicks { get; set; }
 
@@ -24,8 +25,8 @@ internal sealed class MetricTotal
             !double.IsFinite(integral) || integral < 0 || !double.IsFinite(value.ValidSeconds) || value.ValidSeconds <= 0) return;
         Integral += integral * fraction;
         if (includeCoverage) ValidSeconds += value.ValidSeconds * fraction;
-        if (includePeak && value.Peak is { } peak && double.IsFinite(peak) && peak >= 0 && (Peak is null || peak > Peak))
-        { Peak = peak; PeakUtc = end; }
+        if (includePeak && value.Peak is { } peak && double.IsFinite(peak) && peak >= 0 && PreferPeak(peak, end, null))
+        { Peak = peak; PeakUtc = end; Attribution = null; }
         if (bytes.HasValue) Bytes = checked((Bytes ?? 0) + bytes.Value);
         if (ticks.HasValue) CpuTicks = checked((CpuTicks ?? 0) + ticks.Value);
     }
@@ -40,20 +41,31 @@ internal sealed class MetricTotal
     {
         Integral += other.Integral;
         ValidSeconds += other.ValidSeconds;
-        if (other.Peak is { } peak && (Peak is null || peak > Peak)) { Peak = peak; PeakUtc = other.PeakUtc; }
+        if (other.Peak is { } peak && PreferPeak(peak, other.PeakUtc, other.Attribution)) { Peak = peak; PeakUtc = other.PeakUtc; Attribution = other.Attribution; }
         if (other.Bytes.HasValue) Bytes = checked((Bytes ?? 0) + other.Bytes.Value);
         if (other.CpuTicks.HasValue) CpuTicks = checked((CpuTicks ?? 0) + other.CpuTicks.Value);
     }
 
+    internal bool PreferPeak(double value, DateTimeOffset? at, SpikeAttribution? attribution)
+    {
+        if (Peak != value) return Peak is null || value > Peak;
+        if (at != PeakUtc) return at.HasValue && (!PeakUtc.HasValue || at < PeakUtc);
+        if (attribution is null || ReferenceEquals(attribution, Attribution)) return false;
+        if (Attribution is null) return true;
+        int collector = attribution.CollectorRunId.CompareTo(Attribution.CollectorRunId);
+        if (collector != 0) return collector < 0;
+        if (attribution.Sequence != Attribution.Sequence) return attribution.Sequence < Attribution.Sequence;
+        return string.CompareOrdinal(System.Text.Json.JsonSerializer.Serialize(attribution, StatisticsJsonContext.Default.SpikeAttribution),
+            System.Text.Json.JsonSerializer.Serialize(Attribution, StatisticsJsonContext.Default.SpikeAttribution)) < 0;
+    }
+
     public MetricStatistics Snapshot(double observed) => new(ValidSeconds > 0 ? Integral : null,
         ValidSeconds, ValidSeconds > 0 ? Integral / ValidSeconds : null, Peak, Bytes, CpuTicks,
-        observed > 0 ? Math.Clamp(ValidSeconds / observed, 0, 1) : 0, PeakUtc);
+        observed > 0 ? Math.Clamp(ValidSeconds / observed, 0, 1) : 0, PeakUtc, Attribution);
 }
 
-internal sealed class BucketData
+internal class BucketSystemData
 {
-    public double ObservedSeconds { get; set; }
-    public Dictionary<StatisticMetric, MetricTotal> Metrics { get; set; } = [];
     public long UnattributedDownload { get; set; }
     public long UnattributedUpload { get; set; }
     public long UnattributedRead { get; set; }
@@ -69,21 +81,17 @@ internal sealed class BucketData
     public bool MemoryCapacityUnknown { get; set; }
     public bool GpuCapacityUnknown { get; set; }
     public HashSet<string> NetworkScopes { get; set; } = [];
+    public long? EtwStateTicks { get; set; }
 
-    public MetricTotal Metric(StatisticMetric metric)
+    internal void Merge(BucketSystemData other)
     {
-        if (!Metrics.TryGetValue(metric, out var value)) Metrics[metric] = value = new();
-        return value;
-    }
-
-    public void Merge(BucketData other)
-    {
-        ObservedSeconds += other.ObservedSeconds;
-        foreach (var (metric, value) in other.Metrics) Metric(metric).Merge(value);
-        UnattributedDownload += other.UnattributedDownload; UnattributedUpload += other.UnattributedUpload;
-        UnattributedRead += other.UnattributedRead; UnattributedWrite += other.UnattributedWrite;
-        UnattributedEvents += other.UnattributedEvents; LostEvents += other.LostEvents;
-        EtwSeconds += other.EtwSeconds; EtwState = other.EtwState;
+        UnattributedDownload = checked(UnattributedDownload + other.UnattributedDownload); UnattributedUpload = checked(UnattributedUpload + other.UnattributedUpload);
+        UnattributedRead = checked(UnattributedRead + other.UnattributedRead); UnattributedWrite = checked(UnattributedWrite + other.UnattributedWrite);
+        UnattributedEvents = checked(UnattributedEvents + other.UnattributedEvents); LostEvents = checked(LostEvents + other.LostEvents);
+        EtwSeconds += other.EtwSeconds;
+        if (other.EtwStateTicks is { } at && (EtwStateTicks is null || at > EtwStateTicks ||
+            at == EtwStateTicks && other.EtwState > EtwState))
+        { EtwStateTicks = at; EtwState = other.EtwState; }
         MemoryCapacityMin = Min(MemoryCapacityMin, other.MemoryCapacityMin);
         MemoryCapacityMax = Max(MemoryCapacityMax, other.MemoryCapacityMax);
         GpuCapacityMin = Min(GpuCapacityMin, other.GpuCapacityMin);
@@ -102,13 +110,40 @@ internal sealed class BucketData
     private static long? Min(long? a, long? b) => a is null ? b : b is null ? a : Math.Min(a.Value, b.Value);
     private static long? Max(long? a, long? b) => a is null ? b : b is null ? a : Math.Max(a.Value, b.Value);
 
+    public EtwQualityAccounting Quality() => new(UnattributedDownload, UnattributedUpload,
+        UnattributedRead, UnattributedWrite, UnattributedEvents, LostEvents, EtwSeconds, EtwState);
+}
+
+// v2 stored system fields at the root alongside application metrics.
+internal sealed class LegacyBucketData : BucketSystemData
+{
+    public double ObservedSeconds { get; set; }
+    public Dictionary<StatisticMetric, MetricTotal> Metrics { get; set; } = [];
+}
+
+internal sealed class BucketData
+{
+    public BucketSystemData? System { get; set; }
+    public double ObservedSeconds { get; set; }
+    public Dictionary<StatisticMetric, MetricTotal> Metrics { get; set; } = [];
+    public MetricTotal Metric(StatisticMetric metric)
+    {
+        if (!Metrics.TryGetValue(metric, out var value)) Metrics[metric] = value = new();
+        return value;
+    }
+
+    public void Merge(BucketData other)
+    {
+        ObservedSeconds += other.ObservedSeconds;
+        foreach (var (metric, value) in other.Metrics) Metric(metric).Merge(value);
+        if (other.System is { } system) (System ??= new()).Merge(system);
+    }
     public IReadOnlyDictionary<StatisticMetric, MetricStatistics> SnapshotMetrics() =>
         new ReadOnlyDictionary<StatisticMetric, MetricStatistics>(StatisticMetrics.All
             .ToDictionary(metric => metric, metric => Metrics.GetValueOrDefault(metric)?.Snapshot(ObservedSeconds)
                 ?? new MetricStatistics(null, 0, null, null, null, null, 0)));
 
-    public EtwQualityAccounting Quality() => new(UnattributedDownload, UnattributedUpload,
-        UnattributedRead, UnattributedWrite, UnattributedEvents, LostEvents, EtwSeconds, EtwState);
+
 }
 
 internal readonly record struct BucketKey(string Session, string Day, int Kind, long Start, string Entity);
@@ -165,7 +200,7 @@ internal static class ProcessAccountingAggregation
         DateTimeOffset start;
         try { start = value.StartUtc ?? end.AddSeconds(-interval); }
         catch (ArgumentOutOfRangeException) { return false; }
-        if (end <= start) return false;
+        if (end <= start || end > frame.EndUtc) return false;
         window = new(start, end);
         return true;
     }
@@ -185,19 +220,20 @@ internal static class ProcessAccountingAggregation
         var lifetimes = members.Select(p => LifetimeWindow(p, frame)).ToArray();
         var values = members.Select(p => p.Metrics.GetValueOrDefault(metric)).ToArray();
         var windows = values.Select(v => v is not null && TryMetricWindow(v, frame, out var window) ? (Window?)window : null).ToArray();
-        var boundaries = windows.Concat(observations).Where(w => w.HasValue)
+        var boundaries = windows.Concat(observations).Concat(lifetimes.Select(w => (Window?)w)).Where(w => w.HasValue)
             .SelectMany(w => new[] { w!.Value.Start, w.Value.End }).Distinct().Order().ToArray();
         var result = new List<MetricAccounting>();
         for (int i = 1; i < boundaries.Length; i++)
         {
             var start = boundaries[i - 1]; var end = boundaries[i];
             var active = Enumerable.Range(0, members.Count)
-                .Where(index => windows[index] is { } w && w.Start <= start && w.End >= end).ToArray();
+                .Where(index => lifetimes[index].Start <= start && lifetimes[index].End >= end &&
+                    windows[index] is { } w && w.Start <= start && w.End >= end).ToArray();
             if (active.Length == 0 || Enumerable.Range(0, members.Count).Any(index =>
                 lifetimes[index].Start < end && lifetimes[index].End > start && !active.Contains(index))) continue;
             double seconds = (end - start).TotalSeconds;
             double fraction = active.Min(index => Math.Min(1, values[index]!.ValidSeconds / (windows[index]!.Value.End - windows[index]!.Value.Start).TotalSeconds));
-            if (fraction <= 0 || !double.IsFinite(fraction)) continue;
+            if (fraction <= 0 || !double.IsFinite(fraction) || active.Length > 1 && fraction < 1) continue;
             double rate;
             if (metric == StatisticMetric.Gpu && active.Length > 1)
             {
@@ -236,6 +272,9 @@ internal static class ProcessAccountingAggregation
         for (int index = 0; index < members.Count; index++)
         {
             if (!members[index].Metrics.TryGetValue(metric, out var value) || !TryMetricWindow(value, frame, out var window)) return false;
+            var lifetime = LifetimeWindow(members[index], frame);
+            if (lifetime.Start > window.Start || lifetime.End < window.End ||
+                value.ValidSeconds != (window.End - window.Start).TotalSeconds) return false;
             if (index == 0) { common = window; seconds = value.ValidSeconds; }
             else if (common != window || seconds != value.ValidSeconds) return false;
             integral += value.Integral!.Value;

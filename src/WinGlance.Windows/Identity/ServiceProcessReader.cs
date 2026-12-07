@@ -1,14 +1,15 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using WinGlance.Core;
 
 namespace WinGlance.Windows.Identity;
 
 [SupportedOSPlatform("windows")]
 internal static class ServiceProcessReader
 {
-    public static HashSet<int> Read()
+    public static Dictionary<int, IReadOnlyList<HostedService>> Read()
     {
-        var result = new HashSet<int>();
+        var result = new Dictionary<int, IReadOnlyList<HostedService>>();
         var manager = OpenSCManager(null, null, 4);
         if (manager == IntPtr.Zero) return result;
         var buffer = Marshal.AllocHGlobal(256 * 1024);
@@ -20,14 +21,21 @@ internal static class ServiceProcessReader
                 var success = EnumServicesStatusEx(manager, 0, 0x30, 1, buffer, 256 * 1024,
                     out _, out var count, ref resume, null);
                 var error = success ? 0 : Marshal.GetLastWin32Error();
-                if (!success && error != 234) break;
+                if (!success && error != 234) return [];
                 var stride = Marshal.SizeOf<ServiceEntry>();
                 for (var index = 0; index < count; index++)
                 {
                     var entry = Marshal.PtrToStructure<ServiceEntry>(buffer + (int)index * stride);
-                    if (entry.Status.ProcessId is > 0 and <= int.MaxValue) result.Add((int)entry.Status.ProcessId);
+                    if (entry.Status.ProcessId is > 0 and <= int.MaxValue)
+                    {
+                        int pid = (int)entry.Status.ProcessId;
+                        if (!result.TryGetValue(pid, out var services)) result[pid] = services = new List<HostedService>();
+                        ((List<HostedService>)services).Add(new(Marshal.PtrToStringUni(entry.Name) ?? "",
+                            Marshal.PtrToStringUni(entry.DisplayName) ?? ""));
+                    }
                 }
-                if (success || count == 0) break;
+                if (success) break;
+                if (count == 0 || resume == 0) return []; // A partial set cannot prove service group ownership.
             } while (resume != 0);
         }
         finally { Marshal.FreeHGlobal(buffer); CloseServiceHandle(manager); }

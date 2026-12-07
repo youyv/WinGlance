@@ -5,7 +5,8 @@ namespace WinGlance.Statistics;
 public enum StatisticsRange { CurrentSession, Today, LastSevenDays }
 
 public sealed record MetricStatistics(double? Integral, double ValidSeconds, double? Average,
-    double? Peak, long? Bytes, long? CpuTicks, double Coverage, DateTimeOffset? PeakUtc = null);
+    double? Peak, long? Bytes, long? CpuTicks, double Coverage, DateTimeOffset? PeakUtc = null,
+    SpikeAttribution? Attribution = null);
 
 public sealed record StatisticsSummary(double ObservedSeconds,
     IReadOnlyDictionary<StatisticMetric, MetricStatistics> Metrics);

@@ -16,8 +16,10 @@ internal static class DiagnosticsRegression
             await store.QueryAsync(StatisticsRange.Today);
             await store.QueryApplicationAsync(StatisticsRange.Today, "missing");
             await store.FlushAsync();
+            clock.AdvanceHour();
             await store.ResetAsync(StatisticsRange.CurrentSession);
             await clock.Ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            clock.AdvanceHour();
             clock.Tick();
             await WaitUntil(() => listener.Events.Any(e => e.EventId == 2 && e.Text(0) == "finished" && e.Text(1) == "periodic"));
 
@@ -31,6 +33,7 @@ internal static class DiagnosticsRegression
             }
             try
             {
+                clock.AdvanceHour();
                 await store.FlushAsync();
                 throw new InvalidOperationException("Expected flush failure was not raised.");
             }
@@ -109,6 +112,9 @@ internal static class DiagnosticsRegression
 
     private sealed class PeriodicTestClock : TimeProvider
     {
+        private DateTimeOffset _now = new(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void AdvanceHour() => _now = _now.AddHours(1);
         public TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private ManualTimer? _timer;
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)

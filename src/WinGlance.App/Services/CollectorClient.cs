@@ -29,6 +29,7 @@ public sealed class CollectorClient : IDisposable
     private readonly TimeProvider _clock;
     private readonly LiveSnapshotStore _live;
     private readonly StatisticsService? _statistics;
+    private readonly HashSet<Task> _runs = [];
 
     public CollectorClient() : this(new LiveSnapshotStore(), null) { }
     internal CollectorClient(LiveSnapshotStore live, StatisticsService? statistics, TimeProvider? timeProvider = null)
@@ -72,7 +73,11 @@ public sealed class CollectorClient : IDisposable
         }
         previous?.Stop();
         NotifyConnection();
-        return session is null ? Task.CompletedTask : RunAsync(session);
+        if (session is null) return Task.CompletedTask;
+        Task run;
+        lock (_sync) { run = RunAsync(session); _runs.Add(run); }
+        _ = run.ContinueWith(completed => { lock (_sync) _runs.Remove(completed); }, TaskScheduler.Default);
+        return run;
     }
 
     public void DismissNotice()
@@ -183,7 +188,7 @@ public sealed class CollectorClient : IDisposable
         // Heavy aggregation stays outside the lifecycle gate. The second check rejects a
         // frame prepared across a connection replacement or disposal.
         long prepareStarted = DiagnosticTrace.Start();
-        var prepared = LiveSnapshotStore.Prepare(snapshot);
+        var prepared = _live.PrepareFrame(snapshot);
         DiagnosticTrace.End("app.acceptPrepare", prepareStarted, count: snapshot.Processes.Count);
         long gateStarted = 0;
         try
@@ -225,6 +230,15 @@ public sealed class CollectorClient : IDisposable
         string finalMessage = "采集器已断开，可点击重新连接。";
         try
         {
+            if (_statistics is not null)
+            {
+                try { await _statistics.Ready.WaitAsync(token).ConfigureAwait(false); }
+                catch (Exception) when (_statistics.Ready.IsFaulted && !token.IsCancellationRequested)
+                {
+                    // Accept rejects statistics samples after a storage failure. Live monitoring
+                    // and its connection state remain available for this collector session.
+                }
+            }
             if (!File.Exists(_collectorPath)) throw new FileNotFoundException("未找到采集器，请使用 scripts/build.ps1 构建完整应用。", _collectorPath);
             string name = $"WinGlance.{Environment.ProcessId}.{Guid.NewGuid():N}";
             pipe = new NamedPipeServerStream(name, PipeDirection.In, 1, PipeTransmissionMode.Byte,
@@ -247,16 +261,15 @@ public sealed class CollectorClient : IDisposable
             startup.CancelAfter(TimeSpan.FromSeconds(30));
             var exited = process is null ? Task.Delay(Timeout.Infinite, startup.Token) : process.WaitForExitAsync(startup.Token);
             await AwaitStartup(pipe.WaitForConnectionAsync(startup.Token), exited, startup.Token).ConfigureAwait(false);
-            using var reader = new StreamReader(pipe);
+            using var reader = new SnapshotPipeReader();
             bool first = true;
             while (!token.IsCancellationRequested)
             {
-                var read = reader.ReadLineAsync(first ? startup.Token : token).AsTask();
+                var read = reader.ReadAsync(pipe, first ? startup.Token : token).AsTask();
                 if (first) await AwaitStartup(read, exited, startup.Token).ConfigureAwait(false);
-                var line = await read.ConfigureAwait(false);
-                if (line is null) { if (first) finalMessage = "采集器在发送首份数据前断开。"; break; }
-                var snapshot = JsonSerializer.Deserialize<MonitorSnapshot>(line);
-                if (snapshot is null || !TryAcceptObservation(session.Generation, snapshot, out var observation, out bool stateChanged)) continue;
+                var snapshot = await read.ConfigureAwait(false);
+                if (snapshot is null) { if (first) finalMessage = "采集器在发送首份数据前断开。"; break; }
+                if (!TryAcceptObservation(session.Generation, snapshot, out var observation, out bool stateChanged)) continue;
                 if (first) { first = false; startup.Cancel(); }
                 if (stateChanged) NotifyConnection();
                 SnapshotReceived?.Invoke(observation!);
@@ -270,7 +283,13 @@ public sealed class CollectorClient : IDisposable
         }
         finally
         {
-            startup?.Cancel(); startup?.Dispose(); pipe?.Dispose(); process?.Dispose();
+            startup?.Cancel(); startup?.Dispose(); pipe?.Dispose();
+            if (process is not null)
+            {
+                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+                catch (TimeoutException) { /* The owned peer also observes its parent lifetime. */ }
+                finally { process.Dispose(); }
+            }
             bool notify;
             lock (_sync)
             {
@@ -318,6 +337,12 @@ public sealed class CollectorClient : IDisposable
             _connection = _connection with { Connecting = false, Connected = false, Generation = ++_generation };
         }
         previous?.Stop();
+    }
+
+    public Task DrainAsync()
+    {
+        Dispose();
+        lock (_sync) return Task.WhenAll(_runs.ToArray());
     }
 
     private sealed class SessionState(long generation, bool elevated)

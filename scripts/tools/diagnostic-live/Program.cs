@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text.Json;
 using Microsoft.Diagnostics.NETCore.Client;
 using Microsoft.Diagnostics.Tracing;
+using WinGlance.Core;
 
 string Option(string name, string fallback = "")
 { int index = Array.IndexOf(args, name); return index >= 0 && index + 1 < args.Length ? args[index + 1] : fallback; }
@@ -84,22 +85,33 @@ for (int round = 1; round <= rounds; round++)
         using (var pipe = new NamedPipeServerStream(pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
         {
             await pipe.WaitForConnectionAsync().WaitAsync(TimeSpan.FromSeconds(20));
-            using var reader = new StreamReader(pipe);
+            using var legacyReader = args.Contains("--legacy-lines") ? new StreamReader(pipe) : null;
+            using var reader = new SnapshotPipeReader();
             for (int frame = 1; frame <= frames; frame++)
             {
-                string line = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)) ?? throw new EndOfStreamException("Collector stopped before all frames.");
-                using var document = JsonDocument.Parse(line);
-                var root = document.RootElement;
+                MonitorSnapshot frameData;
+                int jsonBytes;
+                if (legacyReader is not null)
+                {
+                    string line = await legacyReader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)) ?? throw new EndOfStreamException();
+                    frameData = JsonSerializer.Deserialize<MonitorSnapshot>(line)!;
+                    jsonBytes = System.Text.Encoding.UTF8.GetByteCount(line);
+                }
+                else
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    frameData = await reader.ReadAsync(pipe, timeout.Token) ?? throw new EndOfStreamException();
+                    jsonBytes = reader.LastPayloadBytes;
+                }
                 process.Refresh();
                 var snapshot = new
                 {
                     Frame = frame, ElapsedSeconds = watch.Elapsed.TotalSeconds,
-                    IsElevated = root.GetProperty("IsElevated").GetBoolean(), Processes = root.GetProperty("Processes").GetArrayLength(),
-                    JsonBytes = System.Text.Encoding.UTF8.GetByteCount(line), CpuSeconds = process.TotalProcessorTime.TotalSeconds,
+                    IsElevated = frameData.IsElevated, Processes = frameData.Processes.Count,
+                    JsonBytes = jsonBytes, CpuSeconds = process.TotalProcessorTime.TotalSeconds,
                     PrivateBytes = process.PrivateMemorySize64, WorkingSetBytes = process.WorkingSet64, KernelHandles = process.HandleCount,
-                    Capabilities = root.GetProperty("Capabilities").Clone(),
-                    EtwQuality = root.TryGetProperty("Accounting", out var accounting) && accounting.TryGetProperty("System", out var system) &&
-                        system.TryGetProperty("EtwQuality", out var quality) ? quality.Clone() : (JsonElement?)null
+                    Capabilities = frameData.Capabilities,
+                    EtwQuality = frameData.Accounting?.System?.EtwQuality
                 };
                 observations.Add(snapshot);
                 if (snapshot.IsElevated != elevated) throw new InvalidOperationException("Collector elevation does not match its benchmark harness.");

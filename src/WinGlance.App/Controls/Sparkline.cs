@@ -3,18 +3,40 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
+using WinGlance.Core;
 
 namespace WinGlance.App.Controls;
 
 public sealed class Sparkline : Canvas
 {
+    protected override Microsoft.UI.Xaml.Automation.Peers.AutomationPeer OnCreateAutomationPeer() => new ChartAutomationPeer(this);
     private IReadOnlyList<(DateTimeOffset Timestamp, double? Value)> _values = [];
     private DateTimeOffset _end;
     private readonly Line _baseline = new() { Opacity = 0.12, StrokeThickness = 1 };
     private readonly List<Polyline> _segments = [];
     public Brush Stroke { get; set; } = new SolidColorBrush(Microsoft.UI.Colors.Teal);
     public double FixedMaximum { get; set; }
-    public Sparkline() { Children.Add(_baseline); SizeChanged += (_, _) => Draw(); }
+    private readonly ChartInspection _inspection;
+    private IReadOnlyDictionary<DateTimeOffset, SpikeAttribution> _attributions = new Dictionary<DateTimeOffset, SpikeAttribution>();
+    public event Action<SpikeContributor>? ContributorSelected;
+    public event Action<bool>? InspectionChanged;
+    public Sparkline()
+    {
+        Children.Add(_baseline); SizeChanged += (_, _) => Draw();
+        _inspection = new(this); _inspection.Selected += c => ContributorSelected?.Invoke(c);
+        _inspection.OpenChanged += open => InspectionChanged?.Invoke(open);
+        PointerMoved += (_, e) =>
+        {
+            if (_values.Count == 0 || _attributions.Count == 0 || ActualWidth < 1) return;
+            var point = e.GetCurrentPoint(this).Position;
+            var time = _end.AddSeconds(-60 + Math.Clamp(point.X / ActualWidth, 0, 1) * 60);
+            var nearest = _values.MinBy(v => Math.Abs((v.Timestamp - time).TotalSeconds));
+            if (Math.Abs((nearest.Timestamp - time).TotalSeconds) > 2.5) { _inspection.Close(); return; }
+            _inspection.Show((60 - (_end - nearest.Timestamp).TotalSeconds) * ActualWidth / 60, point.Y,
+                nearest.Timestamp.ToString("O"), "实时 60 秒 · 同帧贡献 Top 3", [_attributions.GetValueOrDefault(nearest.Timestamp)]);
+        };
+    }
+    public void SetAttributions(IEnumerable<SpikeAttribution> values) => _attributions = values.ToDictionary(v => v.Timestamp);
     public void SetPoints(IEnumerable<(DateTimeOffset Timestamp, double? Value)> values, DateTimeOffset end)
     {
         if (Services.AppPaths.DisableCharts) return;

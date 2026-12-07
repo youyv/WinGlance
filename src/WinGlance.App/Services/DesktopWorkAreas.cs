@@ -4,6 +4,14 @@ namespace WinGlance.App.Services;
 
 internal static class DesktopWorkAreas
 {
+    internal static WorkArea? ForWindow(nint window)
+    {
+        var monitor = MonitorFromWindow(window, 2); // MONITOR_DEFAULTTONEAREST
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        return monitor != 0 && GetMonitorInfo(monitor, ref info)
+            ? new(info.Work.Left, info.Work.Top, info.Work.Right - info.Work.Left, info.Work.Bottom - info.Work.Top) : null;
+    }
+    [DllImport("user32.dll")] private static extern nint MonitorFromWindow(nint window, uint flags);
     internal static IReadOnlyList<WorkArea> Get()
     {
         var areas = new List<WorkArea>();

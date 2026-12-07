@@ -27,19 +27,27 @@ try
     using var sampler = new WindowsSampler(resolver);
     using var pipe = pipeName is null ? null : new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.Asynchronous);
     if (pipe is not null) await pipe.ConnectAsync(15000);
-    using var pipeWriter = pipe is null ? null : new StreamWriter(pipe) { AutoFlush = true };
-    TextWriter output = pipeWriter ?? Console.Out;
+    using var writer = new SnapshotPipeWriter();
     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
     var count = 0;
-    var jsonOptions = new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     do
     {
         if (parent is not null && !parent.IsAlive) break;
         var snapshot = sampler.Sample();
         long serializationStarted = DiagnosticTrace.Start(), serializationAllocation = DiagnosticTrace.Allocated();
-        var json = JsonSerializer.Serialize(snapshot, jsonOptions);
-        if (serializationStarted != 0) DiagnosticTrace.End("collector.serialize", serializationStarted, serializationAllocation, System.Text.Encoding.UTF8.GetByteCount(json));
-        await output.WriteLineAsync(json);
+        if (pipe is not null)
+        {
+            var payload = writer.Encode(snapshot);
+            DiagnosticTrace.End("collector.serialize", serializationStarted, serializationAllocation, payload.Length);
+            await writer.WriteEncodedAsync(pipe, payload);
+        }
+        else
+        {
+            // Human-readable command-line diagnostics retain their line-oriented output.
+            var json = JsonSerializer.Serialize(snapshot, SnapshotJsonContext.Default.MonitorSnapshot);
+            DiagnosticTrace.End("collector.serialize", serializationStarted, serializationAllocation, System.Text.Encoding.UTF8.GetByteCount(json));
+            await Console.Out.WriteLineAsync(json);
+        }
         if (maxSamples > 0 && ++count >= maxSamples) break;
     } while (await timer.WaitForNextTickAsync());
 }

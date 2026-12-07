@@ -25,9 +25,14 @@ public sealed class TrayIcon : IDisposable
     private readonly uint _taskbarCreated;
     private readonly nint _ownedIcon;
     private bool _disposed;
-    public TrayIcon(nint window)
+    private bool _menuOpen;
+    private readonly Func<Action, bool> _enqueue;
+    internal OverlayHotkeys Hotkeys { get; }
+    public TrayIcon(nint window, Func<Action, bool> enqueue)
     {
         _window = window;
+        Hotkeys = new(new NativeHotkeyBackend(window));
+        _enqueue = enqueue;
         _callback = WndProc;
         _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
         _ownedIcon = LoadImage(0, Path.Combine(AppContext.BaseDirectory, "Assets", "WinGlance.ico"), 1, 32, 32, 0x10);
@@ -50,6 +55,8 @@ public sealed class TrayIcon : IDisposable
     }
     private nint WndProc(nint hwnd, uint msg, nuint w, nint l, nuint id, nuint data)
     {
+        if (_disposed) return DefSubclassProc(hwnd, msg, w, l);
+        if (msg == 0x0312) { Dispatch(() => Hotkeys.Dispatch((int)w)); return 0; }
         if (msg == 0x0011) { SessionQuery?.Invoke(); return 1; } // WM_QUERYENDSESSION: allow shutdown
         if (msg == 0x0016) { SessionEnd?.Invoke(w != 0); return 0; } // WM_ENDSESSION, including cancellation
         if (msg is 0x007E or 0x001A) DisplayChanged?.Invoke(); // display/work-area changes
@@ -63,10 +70,14 @@ public sealed class TrayIcon : IDisposable
         }
         if (msg == 0x8001)
         {
-            if ((uint)l == 0x0202 || (uint)l == 0x0203) ShowRequested?.Invoke();
-            if ((uint)l == 0x0205)
+            if ((uint)l == 0x0202 || (uint)l == 0x0203) Dispatch(() => ShowRequested?.Invoke());
+            if ((uint)l == 0x0205 && !_menuOpen)
             {
+                _menuOpen = true;
                 var menu = CreatePopupMenu();
+                uint selected = 0;
+                try
+                {
                 AppendMenu(menu, 0, 1, "打开 WinGlance");
                 AppendMenu(menu, 0, 2, "显示 / 隐藏悬浮条");
                 AppendMenu(menu, CanRestoreOverlayInteraction ? 0u : 1u, 4, "恢复悬浮条交互(&R)");
@@ -74,17 +85,23 @@ public sealed class TrayIcon : IDisposable
                 AppendMenu(menu, 0, 3, "退出");
                 GetCursorPos(out var point);
                 SetForegroundWindow(hwnd);
-                uint selected = TrackPopupMenu(menu, 0x100 | 0x2, point.X, point.Y, 0, hwnd, 0);
-                DestroyMenu(menu);
-                if (selected == 1) ShowRequested?.Invoke();
-                if (selected == 2) OverlayRequested?.Invoke();
-                if (selected == 3) ExitRequested?.Invoke();
-                if (selected == 4) OverlayInteractionRequested?.Invoke();
+                selected = TrackPopupMenu(menu, 0x100 | 0x2, point.X, point.Y, 0, hwnd, 0);
+                PostMessage(hwnd, 0, 0, 0); // WM_NULL completes foreground popup dismissal.
+                }
+                finally { if (menu != 0) DestroyMenu(menu); _menuOpen = false; }
+                Dispatch(() =>
+                {
+                    if (selected == 1) ShowRequested?.Invoke();
+                    if (selected == 2) OverlayRequested?.Invoke();
+                    if (selected == 3) ExitRequested?.Invoke();
+                    if (selected == 4) OverlayInteractionRequested?.Invoke();
+                });
             }
         }
         return DefSubclassProc(hwnd, msg, w, l);
     }
-    public void Dispose() { if (_disposed) return; _disposed = true; Shell_NotifyIcon(2, ref _data); RemoveWindowSubclass(_window, _callback, 42); if (_ownedIcon != 0) DestroyIcon(_ownedIcon); }
+    private void Dispatch(Action action) => _enqueue(() => { if (!_disposed) action(); });
+    public void Dispose() { if (_disposed) return; _disposed = true; Hotkeys.Dispose(); Shell_NotifyIcon(2, ref _data); RemoveWindowSubclass(_window, _callback, 42); if (_ownedIcon != 0) DestroyIcon(_ownedIcon); }
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] private struct NotifyIconData
     {
@@ -111,9 +128,10 @@ public sealed class TrayIcon : IDisposable
     [DllImport("user32.dll")] private static extern bool DestroyMenu(nint menu);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint window);
+    [DllImport("user32.dll")] private static extern bool PostMessage(nint window, uint message, nuint w, nint l);
 }
 
-public static class ProcessActions
+public static partial class ProcessActions
 {
     private static readonly HashSet<string> ProtectedNames = new(StringComparer.OrdinalIgnoreCase)
         { "system", "registry", "idle", "smss", "csrss", "wininit", "winlogon", "lsass", "services", "secure system" };

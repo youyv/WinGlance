@@ -10,7 +10,37 @@ internal static class OptimizationRegressionTests
         ("Cached totals and dirty coverage survive a mid-transaction rollback", RollbackCachedTotals),
         ("Unchanged coverage is not rewritten on an empty flush", UnchangedCoverage),
         ("Ready GPU zero contributes time while unavailable GPU stays a gap", ZeroGpu),
+        ("Compaction follows hour/day watermarks and retries after rollback", CompactionWatermarks),
     ];
+
+    private static async Task CompactionWatermarks(string path)
+    {
+        var origin = new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero);
+        var zone = TimeZoneInfo.CreateCustomTimeZone("fixture+0545", TimeSpan.FromMinutes(345), "fixture", "fixture");
+        var clock = new TestClock(origin);
+        await using (var store = new StatisticsService(path, zone, timeProvider: clock))
+        {
+            await store.FlushAsync();
+            Check(store.CompactionCount == 1, "First flush catches up archive retention");
+            clock.Set(origin.AddMinutes(14)); await store.FlushAsync();
+            Check(store.CompactionCount == 1, "Repeated same-hour flush does not scan archive");
+            clock.Set(origin.AddMinutes(16)); await store.FlushAsync();
+            Check(store.CompactionCount == 2, "Local midnight compacts even within one UTC hour");
+            clock.Set(origin.AddHours(1)); await store.FlushAsync();
+            Check(store.CompactionCount == 3, "Advancing hour cutoff compacts");
+            Execute(path, "CREATE TRIGGER fail_watermark BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+            clock.Set(origin.AddHours(2));
+            try { await store.FlushAsync(); throw new InvalidOperationException("Expected write failure"); }
+            catch (SqliteException) { }
+            Check(store.CompactionCount == 3, "Rolled-back flush cannot advance compaction watermarks");
+            Execute(path, "DROP TRIGGER fail_watermark");
+            await store.FlushAsync();
+            Check(store.CompactionCount == 4, "Failed boundary is retried on the next successful flush");
+        }
+        await using var reopened = new StatisticsService(path, zone, timeProvider: clock);
+        await reopened.FlushAsync();
+        Check(reopened.CompactionCount == 1, "Restart performs one archive catch-up");
+    }
 
     private static async Task HostIdentity(string path)
     {

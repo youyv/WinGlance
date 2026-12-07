@@ -13,6 +13,7 @@ using WinGlance.Core;
 
 [assembly: SupportedOSPlatform("windows")]
 
+DiagnosticIsolation.Ensure();
 int passed = 0;
 void Check(bool condition, string message)
 {
@@ -35,10 +36,21 @@ static ProcessSample ProcessRow(int pid, string? path) => new(new(pid, pid * 100
     new("software", "示例软件", "example", path, null, SoftwareCategory.Application, "fixture"),
     0, 0, 0, 0, 0, 0, new Dictionary<string, double>(), 0, 0);
 
+await Batch1Regression.Run(Check);
+await EndpointSearchTests.Run(Check);
+Batch5Regression.Run(Check);
+
 var main = ProcessRow(1101, @"C:\Main\main.exe");
 var child = ProcessRow(2202, @"C:\Child\child.exe");
 var inaccessibleChild = ProcessRow(3303, null);
 var group = new SoftwareSample("software", main.Software, [main, child, inaccessibleChild], 0, 0, 0, 0, 0, 0, 0, 0, 0);
+var hiddenStore = new LiveSnapshotStore { PresentationEnabled = false };
+var hiddenSnapshot = Snapshots.Create(false) with { Processes = [main] };
+hiddenStore.Accept(hiddenSnapshot);
+Check(hiddenStore.Latest!.Software.Count == 0 && hiddenStore.SystemHistory().Length == 1 && ReferenceEquals(hiddenStore.Latest.Snapshot, hiddenSnapshot),
+    "Tray-only frames retain raw system/accounting data while skipping display aggregation");
+Check(hiddenStore.EnsurePresentation()!.Software.Single().Key == main.Software.Key && hiddenStore.PresentationEnabled,
+    "Restoring the main window materializes its latest frame immediately");
 string tooltip = ProcessPresentation.Tooltip("子进程", group, child);
 Check(tooltip.Contains(child.Software.FilePath!) && tooltip.EndsWith("PID: 2202") && !tooltip.Contains("1101") && !tooltip.Contains(main.Software.FilePath!),
     "child tooltip contains only its own PID and executable path");
@@ -364,19 +376,18 @@ internal sealed class FakeLauncher : IDisposable
 internal sealed class FakePeer(string name) : IDisposable
 {
     private readonly NamedPipeClientStream _pipe = new(".", name, PipeDirection.Out, PipeOptions.Asynchronous);
-    private StreamWriter? _writer;
+    private readonly SnapshotPipeWriter _writer = new();
     private bool _disposed;
     internal async Task Connect(CancellationToken token)
     {
         await _pipe.ConnectAsync(5000, token);
-        _writer = new StreamWriter(_pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
     }
-    internal Task Send(MonitorSnapshot snapshot) => _writer!.WriteLineAsync(JsonSerializer.Serialize(snapshot));
+    internal Task Send(MonitorSnapshot snapshot) => _writer.WriteAsync(_pipe, snapshot).AsTask();
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        _writer?.Dispose();
+        _writer.Dispose();
         _pipe.Dispose();
     }
 }

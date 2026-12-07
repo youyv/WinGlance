@@ -39,6 +39,11 @@ public sealed partial class StatisticsView : UserControl
     {
         _service = service;
         InitializeComponent();
+        TrendChart.ContributorSelected += async contributor =>
+        {
+            _selectedId = contributor.Key; DetailIcon.Source = null; HistoryDetail.Visibility = Visibility.Visible;
+            await UpdateDetailAsync(_version);
+        };
         StatsHideSystem.IsOn = hideSystem;
         RankingList.ItemsSource = _rows;
         RankingList.ContainerContentChanging += (_, args) => ListViewMotion.Reset(args.ItemContainer);
@@ -61,6 +66,10 @@ public sealed partial class StatisticsView : UserControl
     {
         if (StatsHideSystem.IsOn == value) return;
         StatsHideSystem.IsOn = value;
+    }
+    internal void FindContributor(string name)
+    {
+        StatsHideSystem.IsOn = false; StatsSearch.Text = name; RefreshRows();
     }
     internal void SetCollectionState(CollectionPresentation state)
     {
@@ -139,7 +148,7 @@ public sealed partial class StatisticsView : UserControl
             notice = Join(notice, "应用流量仅覆盖增强采集可用的时段；过去未采集的数据无法补回。");
         _coverageNotice = notice; _coverageWarning = snapshot.Warning is not null; _queryFailed = false;
         RenderRecordingNotice();
-        SaveStatus.Text = (snapshot.LastSavedUtc is { } saved ? $"已保存 {saved.LocalDateTime:HH:mm:ss}" : "等待首次保存") + " · 每 30 秒保存 · 历史保留 7 天" + (snapshot.LastResetUtc is { } reset ? $" · 上次重置 {reset.LocalDateTime:MM-dd HH:mm:ss}" : "");
+        SaveStatus.Text = (snapshot.LastSavedUtc is { } saved ? $"已保存 {saved.LocalDateTime:HH:mm:ss}" : "等待首次保存") + $" · 每 {_service.FlushIntervalSeconds} 秒保存 · 历史保留 7 天" + (snapshot.LastResetUtc is { } reset ? $" · 上次重置 {reset.LocalDateTime:MM-dd HH:mm:ss}" : "");
         string quality = "仅统计 WinGlance 运行期间；系统筛选不改变整机统计及排行占比分母。";
         if (snapshot.EtwQuality is { } q)
         {

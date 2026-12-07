@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using WinGlance.Core;
+using WinGlance.App.Services;
 
 namespace WinGlance.App.ViewModels;
 
@@ -13,11 +14,17 @@ public sealed class SoftwareRow : INotifyPropertyChanged
     public ProcessSample? Process { get; private set; }
     public string Key { get; }
     public bool IsChild => Process is not null;
+    private readonly MetricPresentation _presentation = new();
+    public double? DisplayValue(StatisticMetric metric) => _presentation[metric];
+    public void ObservePresentation(SoftwareSample sample, DateTimeOffset time, double interval) => _presentation.Observe(sample, time, interval);
 
     private bool _initialized;
     private string? _iconPath;
     private BitmapImage? _icon;
     private string _name = "", _subtitle = "", _tooltip = "", _expandGlyph = "›";
+    private string _endpointSummary = "", _renderedEndpointSummary = "";
+    internal void SetEndpointSummary(IEnumerable<ProcessConnection> connections) => _endpointSummary = string.Join(" · ",
+        connections.Select(c => $"{c.Protocol} {c.LocalEndpoint}" + (c.RemoteEndpoint is null ? "" : " → " + c.RemoteEndpoint) + " " + c.State).Distinct().Take(3));
     private string _cpu = "—", _gpu = "—", _memory = "—", _download = "—", _upload = "—";
     private string _diskRead = "读 —", _diskWrite = "写 —";
     private double? _cpuRaw, _gpuRaw, _memoryRaw, _downloadRaw, _uploadRaw, _diskReadRaw, _diskWriteRaw;
@@ -52,11 +59,12 @@ public sealed class SoftwareRow : INotifyPropertyChanged
         Update(sample, process, false);
     }
 
-    public void Update(SoftwareSample sample, ProcessSample? process, bool expanded)
+    public void Update(SoftwareSample sample, ProcessSample? process, bool expanded, DateTimeOffset? time = null, double interval = 1)
     {
         var previousSample = Sample;
         var previousProcess = Process;
         bool isChild = process is not null;
+        if (!isChild) ObservePresentation(sample, time ?? DateTimeOffset.UtcNow, interval);
         bool childChanged = isChild != (previousProcess is not null);
         string name = process?.Software.ProcessName ?? sample.Software.DisplayName;
         bool nameChanged = !string.Equals(_name, name, StringComparison.Ordinal);
@@ -64,18 +72,21 @@ public sealed class SoftwareRow : INotifyPropertyChanged
             !string.Equals(previousProcess is null ? previousSample.Software.FilePath : previousProcess.Software.FilePath,
                 process is null ? sample.Software.FilePath : process.Software.FilePath, StringComparison.Ordinal) ||
             (isChild ? previousProcess?.Identity != process!.Identity : !SamePids(previousSample.Processes, sample.Processes));
-        bool subtitleChanged = !_initialized || childChanged || (isChild
-            ? previousProcess?.Identity.Pid != process!.Identity.Pid
-            : previousSample.Processes.Count != sample.Processes.Count || previousSample.Software.Category != sample.Software.Category);
         Sample = sample;
         Process = process;
 
         Set(ref _name, name, Changes.Name);
-        if (subtitleChanged)
-            Set(ref _subtitle, process is { } child ? $"PID {child.Identity.Pid}" :
-                $"{sample.Processes.Count} 个进程 · {CategoryName(sample.Software.Category)}", Changes.Subtitle);
-        if (tooltipChanged)
-            Set(ref _tooltip, ProcessPresentation.Tooltip(name, sample, process), Changes.Tooltip);
+        string context = ProcessContextPresentation.Describe(sample, process);
+        Set(ref _subtitle, (process is { } child ? $"PID {child.Identity.Pid}" :
+            $"{sample.Processes.Count} 个进程 · {CategoryName(sample.Software.Category)}") +
+            (_endpointSummary.Length > 0 ? " · " + _endpointSummary : context.Length > 0 ? " · " + context : ""), Changes.Subtitle);
+        if (tooltipChanged || !isChild || process?.Context != previousProcess?.Context || _endpointSummary != _renderedEndpointSummary)
+            Set(ref _tooltip, ProcessPresentation.Tooltip(name, sample, process) +
+                (!isChild && _presentation.IsHolding ? "\n" + MetricPresentation.WarmingTooltip : "") +
+                (context.Length > 0 ? "\n" + context : "") +
+                (_endpointSummary.Length > 0 ? "\n" + _endpointSummary : "") +
+                ((process is null ? sample.Processes.Any(p => p.Context?.Services.Count > 0) : process.Context?.Services.Count > 0)
+                    ? "\n" + ProcessContextPresentation.ServiceNotice : ""), Changes.Tooltip);
         if (!_initialized || childChanged)
         {
             Set(ref _indent, new Thickness(isChild ? 28 : 0, 0, 0, 0), Changes.Indent);
@@ -88,28 +99,29 @@ public sealed class SoftwareRow : INotifyPropertyChanged
         if (!string.Equals(_iconPath, iconPath, StringComparison.Ordinal))
         {
             _iconPath = iconPath;
-            try { _icon = iconPath is null ? null : new BitmapImage(new Uri(iconPath)); } catch { _icon = null; }
+            _icon = IconCache.Get(iconPath);
             Notify(Changes.Icon);
         }
 
-        double? cpu = isChild ? process!.CpuPercent : sample.CpuPercent;
+        double? cpu = isChild ? process!.CpuPercent : DisplayValue(StatisticMetric.Cpu);
         // Compute a child's engine maximum only once, sharing it between text and progress.
-        double? gpuBar = isChild ? MaximumEngine(process!.GpuEngines) : sample.GpuPercent;
+        double? gpuBar = isChild ? MaximumEngine(process!.GpuEngines) : DisplayValue(StatisticMetric.Gpu);
         double? gpuText = isChild && process!.GpuState != MetricState.Ready ? null : gpuBar;
         UpdateMetric(ref _cpuRaw, cpu, ref _cpu, Display.Percent, Changes.Cpu);
         UpdateMetric(ref _gpuRaw, gpuText, ref _gpu, Display.Percent, Changes.Gpu);
-        UpdateMetric(ref _memoryRaw, isChild ? process!.PrivateWorkingSetBytes : sample.PrivateWorkingSetBytes, ref _memory, Display.Bytes, Changes.Memory);
-        UpdateMetric(ref _downloadRaw, isChild ? process!.DownloadBytesPerSecond : sample.DownloadBytesPerSecond, ref _download, Display.Rate, Changes.Download);
-        UpdateMetric(ref _uploadRaw, isChild ? process!.UploadBytesPerSecond : sample.UploadBytesPerSecond, ref _upload, Display.Rate, Changes.Upload);
-        UpdateMetric(ref _diskReadRaw, isChild ? process!.DiskReadBytesPerSecond : sample.DiskReadBytesPerSecond, ref _diskRead,
+        UpdateMetric(ref _memoryRaw, isChild ? process!.PrivateWorkingSetBytes : DisplayValue(StatisticMetric.Memory), ref _memory, Display.Bytes, Changes.Memory);
+        UpdateMetric(ref _downloadRaw, isChild ? process!.DownloadBytesPerSecond : DisplayValue(StatisticMetric.Download), ref _download, Display.Rate, Changes.Download);
+        UpdateMetric(ref _uploadRaw, isChild ? process!.UploadBytesPerSecond : DisplayValue(StatisticMetric.Upload), ref _upload, Display.Rate, Changes.Upload);
+        UpdateMetric(ref _diskReadRaw, isChild ? process!.DiskReadBytesPerSecond : DisplayValue(StatisticMetric.DiskRead), ref _diskRead,
             static value => "读 " + Display.Rate(value), Changes.DiskRead);
-        UpdateMetric(ref _diskWriteRaw, isChild ? process!.DiskWriteBytesPerSecond : sample.DiskWriteBytesPerSecond, ref _diskWrite,
+        UpdateMetric(ref _diskWriteRaw, isChild ? process!.DiskWriteBytesPerSecond : DisplayValue(StatisticMetric.DiskWrite), ref _diskWrite,
             static value => "写 " + Display.Rate(value), Changes.DiskWrite);
         if (Set(ref _cpuValue, Math.Round(cpu ?? 0, 1), Changes.CpuValue))
             Set(ref _cpuBrush, Heat(_cpuValue, "#38B7A4"), Changes.CpuBrush);
         if (Set(ref _gpuValue, Math.Round(gpuBar ?? 0, 1), Changes.GpuValue))
             Set(ref _gpuBrush, Heat(_gpuValue, "#8B83DC"), Changes.GpuBrush);
         _initialized = true;
+        _renderedEndpointSummary = _endpointSummary;
     }
 
     private void UpdateMetric(ref double? previous, double? next, ref string display,

@@ -13,6 +13,8 @@ internal sealed class EtwTrafficCollector : IDisposable
 {
     private readonly object _gate = new();
     private readonly ProcessLifetimeMap _lifetimes = new();
+    private readonly VolumeDevicePaths _volumes = new();
+    private readonly Dictionary<int, long> _pathQueryErrors = [];
     private Dictionary<ProcessIdentity, TrafficBytes> _pending = [];
     private TraceEventSession? _session;
     private Task? _pump;
@@ -97,24 +99,42 @@ internal sealed class EtwTrafficCollector : IDisposable
     {
         ProcessIdentity? identity = null;
         string? path = null;
+        string? nativePath = null;
+        int pathError = 0;
+        long? exitTicks = null, kernelTicks = null, userTicks = null;
         // One limited-information open per new process, never one per packet.
         using (var handle = OpenProcess(0x1000, false, pid))
-            if (!handle.IsInvalid && GetProcessTimes(handle, out long creation, out _, out _, out _) && creation > 0)
+            if (!handle.IsInvalid && GetProcessTimes(handle, out long creation, out long exit, out long kernel, out long user) && creation > 0)
             {
                 long ticks = DateTime.FromFileTimeUtc(creation).Ticks;
                 if (ticks <= eventTicks)
                 {
                     identity = new ProcessIdentity(pid, ticks);
+                    exitTicks = exit >= creation ? DateTime.FromFileTimeUtc(exit).Ticks : null;
+                    kernelTicks = kernel;
+                    userTicks = user;
                     var text = new StringBuilder(32768);
                     int length = text.Capacity;
                     if (QueryFullProcessImageName(handle, 0, text, ref length)) path = text.ToString();
+                    else
+                    {
+                        pathError = Marshal.GetLastPInvokeError();
+                        length = text.Capacity;
+                        if (QueryFullProcessImageName(handle, 1, text, ref length))
+                        {
+                            nativePath = text.ToString();
+                            path = _volumes.Translate(nativePath);
+                        }
+                    }
                 }
             }
         lock (_gate)
         {
             _lifetimes.ObserveStart(pid, eventTicks, processKey, identity);
+            if (pathError != 0) _pathQueryErrors[pathError] = _pathQueryErrors.GetValueOrDefault(pathError) + 1;
             if (identity is not null && _processInfo.Count < MaxProcessBuckets)
-                _processInfo[identity] = new(identity, imageName, path, eventTicks);
+                _processInfo[identity] = new(identity, imageName, path, eventTicks, exitTicks, exitTicks, kernelTicks, userTicks,
+                    pathError, path is null ? nativePath : null);
             // A start event may arrive after network buffers. Never retain a pre-fence bucket under
             // a different generation of this PID; conservatively count it as unassigned instead.
             foreach (var key in _pending.Keys.Where(x => x.Pid == pid && x != identity).ToArray())
@@ -256,7 +276,8 @@ internal sealed class EtwTrafficCollector : IDisposable
 }
 
 internal sealed record TrafficProcessInfo(ProcessIdentity Identity, string ImageName, string? Path, long EventUtcTicks,
-    long? ExitUtcTicks = null);
+    long? ExitUtcTicks = null, long? HandleExitUtcTicks = null, long? KernelTicks = null, long? UserTicks = null,
+    int PathError = 0, string? UnmappedDevicePath = null);
 internal sealed record TrafficDrain(Dictionary<ProcessIdentity, TrafficBytes> Bytes, Capability Capability,
     double IntervalSeconds, DateTimeOffset StartUtc, DateTimeOffset EndUtc, EtwQualityAccounting Quality,
     IReadOnlyDictionary<ProcessIdentity, TrafficProcessInfo> Processes);

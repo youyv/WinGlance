@@ -56,10 +56,12 @@ function CountConnections {
  if (-not $list) { return 0 }
  return $list.FindAll($tree,[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::ListItem)).Count
 }
-function StartFixture($name, [bool]$initialOverlay=$false, [string]$fault='', [bool]$minimized=$false) {
+function StartFixture($name, [bool]$initialOverlay=$false, [string]$fault='', [bool]$minimized=$false, [hashtable]$extraSettings=@{}) {
  $script:directory = Join-Path $runRoot $name
  New-Item -ItemType Directory -Path $script:directory | Out-Null
- @{Theme='Dark'; HideSystem=$false; CloseToTray=$true; ShowOverlay=$initialOverlay; OverlayClickThrough=$initialOverlay; OverlayOpacity=0.8} | ConvertTo-Json | Set-Content (Join-Path $script:directory 'settings.json') -Encoding utf8
+ $fixtureSettings = @{Theme='Dark'; HideSystem=$false; CloseToTray=$true; ShowOverlay=$initialOverlay; OverlayClickThrough=$initialOverlay; OverlayOpacity=0.8}
+ foreach ($key in $extraSettings.Keys) { $fixtureSettings[$key] = $extraSettings[$key] }
+ $fixtureSettings | ConvertTo-Json | Set-Content (Join-Path $script:directory 'settings.json') -Encoding utf8
  if ($fault) { New-Item -ItemType File -Path (Join-Path $script:directory ('fault-'+$fault)) | Out-Null }
  $info = [Diagnostics.ProcessStartInfo]::new($binary)
  $info.UseShellExecute=$false

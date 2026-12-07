@@ -1,6 +1,7 @@
 using WinGlance.Core;
 using WinGlance.Windows.Telemetry;
 
+DiagnosticIsolation.Ensure();
 if (args.Contains("--parent-target")) { Console.ReadLine(); return; }
 static void Equal(object? actual, object? expected, string test)
 {
@@ -9,8 +10,31 @@ static void Equal(object? actual, object? expected, string test)
 }
 
 DiskCounterAccountingTests.Run(Equal);
+Equal(AccountingMath.CpuPercent(-1, 1, 8), null, "negative CPU counter delta is unavailable");
+Equal(AccountingMath.CpuPercent(80000001, 1, 8), null, "CPU over capacity is unavailable");
+Equal(AccountingMath.CpuPercent(80000000, 1, 8), 100d, "exact CPU capacity remains valid");
+Equal(AccountingMath.CpuPercent(100000001, 1, 10), 100d, "CPU floating rounding tolerance clamps only epsilon");
+Equal(AccountingMath.CpuPercent(100000002, 1, 10), null, "CPU beyond epsilon is rejected");
+Equal(AccountingMath.CpuPercent(0, 1, 8), 0d, "idle CPU is a measured zero");
+Equal(AccountingMath.CpuPercent(1, double.NaN, 8), null, "invalid CPU denominator is rejected");
+Equal(AccountingMath.CpuPercent(1, 1, 0), null, "missing CPU capacity is rejected");
 
 var map = new ProcessLifetimeMap();
+var paths = new ProcessPathCache();
+int pathQueries = 0;
+string? PathQuery() { pathQueries++; return null; }
+var pathIdentity = new ProcessIdentity(88, 100);
+paths.Read(pathIdentity, 0, PathQuery); paths.Read(pathIdentity, .5, PathQuery);
+Equal(pathQueries, 1, "failed path queries back off within a verified lifetime");
+paths.Read(pathIdentity, 1, PathQuery); paths.Read(pathIdentity, 2, PathQuery);
+Equal(pathQueries, 2, "failed path query retry delay increases");
+Equal(paths.Read(pathIdentity, 3, () => "C:\\app.exe"), "C:\\app.exe", "path retry can recover");
+Equal(paths.Read(pathIdentity, 100, () => throw new Exception("cached path queried again")), "C:\\app.exe", "verified successful path is reused");
+paths.Read(new(88, 0), 3, PathQuery); paths.Read(new(88, 0), 3, PathQuery);
+Equal(paths.Count, 1, "unverified PID-zero-start identities are never cached");
+Equal(paths.Read(new(88, 101), 3, () => "C:\\replacement.exe"), "C:\\replacement.exe", "PID reuse has an independent path cache entry");
+paths.Retain(new HashSet<ProcessIdentity>());
+Equal(paths.Count, 0, "exited process paths are evicted");
 var old = new ProcessIdentity(42, 100);
 var next = new ProcessIdentity(42, 200);
 map.ObserveSnapshot([old], 150);

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using WinGlance.Core;
+using WinGlance.Windows.Identity;
 
 namespace WinGlance.Windows.Telemetry;
 
@@ -46,30 +47,53 @@ public sealed partial class WindowsSampler
 
     private MetricAccounting CpuMetric(long ticks, double seconds, bool continuous, DateTimeOffset endUtc)
     {
-        double integral = ticks / (double)TimeSpan.TicksPerSecond / _processorCount * 100;
-        if (!continuous || !AccountingMath.Continuous(seconds)) return AccountingMath.Missing(MetricState.WarmingUp, seconds);
-        if (ticks < 0 || integral / seconds > 100.000001)
+        var percent = AccountingMath.CpuPercent(ticks, seconds, _processorCount);
+        if (ticks < 0 || (seconds > 0.001 && percent is null))
             return AccountingMath.Missing(MetricState.Error, seconds, "CPU累计时间回退或超出整机容量");
-        return new(integral, seconds, integral / seconds, CpuTicksDelta: ticks, IntervalSeconds: seconds,
+        if (!continuous || !AccountingMath.Continuous(seconds)) return AccountingMath.Missing(MetricState.WarmingUp, seconds);
+        return new(percent * seconds, seconds, percent, CpuTicksDelta: ticks, IntervalSeconds: seconds,
             StartUtc: endUtc.AddSeconds(-seconds), EndUtc: endUtc);
     }
 
-    private void RememberSoftware(ProcessIdentity identity, SoftwareIdentity software)
+    private SoftwareIdentity RememberSoftware(ProcessIdentity identity, SoftwareIdentity software)
     {
-        if (identity.StartTimeUtcTicks <= 0) return;
-        _softwareHistory[identity] = (software, Stopwatch.GetTimestamp());
+        _softwareHistory.TryGetValue(identity, out var previous);
+        var services = previous.Software?.StatisticsKey is null && IdentityPolicy.IsSharedHost(software.ProcessName)
+            ? (_resolver as ProcessIdentityResolver)?.ProvenHostServices(identity) : null;
+        var bound = StatisticsIdentity.Bind(software, previous.Software, services);
+        if (identity.StartTimeUtcTicks > 0) _softwareHistory[identity] = (bound, Stopwatch.GetTimestamp());
+        return bound;
     }
 
     private void TrackCpuHandle(ProcessIdentity identity, long ticks, long timestamp, DateTimeOffset utc)
     {
         if (_cpuHandles.TryGetValue(identity, out var held))
-        { held.Ticks = ticks; held.Timestamp = timestamp; held.Utc = utc; return; }
+        { held.Ticks = ticks; held.Timestamp = timestamp; held.Utc = utc; held.HasBaseline = true; return; }
         if (_cpuHandles.Count >= 4096) return;
         var handle = OpenProcess(0x1000, false, identity.Pid);
         if (handle.IsInvalid || !GetProcessTimesAccounting(handle, out long creation, out _, out _, out _) ||
             creation <= 0 || DateTime.FromFileTimeUtc(creation).Ticks != identity.StartTimeUtcTicks)
         { handle.Dispose(); return; }
-        _cpuHandles[identity] = new(handle, ticks, timestamp, utc);
+        _cpuHandles[identity] = new(handle, ticks, timestamp, utc) { HasBaseline = true };
+    }
+
+    private long? ReadCpuTicks(ProcessIdentity identity)
+    {
+        bool retained = _cpuHandles.TryGetValue(identity, out var held);
+        var handle = retained ? held!.Handle : OpenProcess(0x1000, false, identity.Pid);
+        try
+        {
+            if (handle.IsInvalid || !GetProcessTimesAccounting(handle, out long creation, out long exit, out long kernel, out long user) ||
+                creation <= 0 || DateTime.FromFileTimeUtc(creation).Ticks != identity.StartTimeUtcTicks || exit != 0 ||
+                kernel < 0 || user < 0 || kernel > long.MaxValue - user) return null;
+            if (!retained && _cpuHandles.Count < 4096)
+            {
+                _cpuHandles[identity] = new(handle, 0, Stopwatch.GetTimestamp(), DateTimeOffset.UtcNow);
+                retained = true;
+            }
+            return kernel + user;
+        }
+        finally { if (!retained) handle.Dispose(); }
     }
 
     private void CaptureExitedCpu(HashSet<ProcessIdentity> current, Dictionary<ProcessIdentity, MetricAccounting> values, bool reset)
@@ -81,16 +105,39 @@ public sealed partial class WindowsSampler
             var held = pair.Value;
             bool readable = GetProcessTimesAccounting(held.Handle, out _, out long exited, out long kernel, out long user);
             if (readable && exited == 0 && (now - held.Timestamp) / (double)Stopwatch.Frequency <= 30) continue;
-            if (readable && exited > 0)
+            if (!reset && readable && exited > 0 && !_consumedCpu.ContainsKey(pair.Key))
             {
-                var endUtc = new DateTimeOffset(DateTime.FromFileTimeUtc(exited));
-                double seconds = (endUtc - held.Utc).TotalSeconds;
-                if (kernel >= 0 && user >= 0 && kernel <= long.MaxValue - user)
-                    values[pair.Key] = CpuMetric(kernel + user - held.Ticks, seconds, !reset, endUtc);
+                long exit = DateTime.FromFileTimeUtc(exited).Ticks;
+                var delta = TerminalCpuAccounting.Measure(pair.Key.StartTimeUtcTicks, exit, kernel, user,
+                    Math.Max(_collectorStartedUtc.UtcTicks, _continuousSince.UtcTicks), DateTime.UtcNow.Ticks, _processorCount,
+                    held.HasBaseline ? (held.Utc.UtcTicks, held.Ticks) : null, _knownIdentities.Contains(pair.Key));
+                if (delta is not null) { values[pair.Key] = delta; _consumedCpu[pair.Key] = exit; }
             }
             held.Handle.Dispose();
             _cpuHandles.Remove(pair.Key);
         }
+    }
+
+    private DateTimeOffset _continuousSince;
+    private readonly Dictionary<ProcessIdentity, long> _consumedCpu = [];
+
+    private void RecoverTerminalCpu(TrafficDrain traffic, HashSet<ProcessIdentity> previous,
+        Dictionary<ProcessIdentity, MetricAccounting> cpu, bool reset)
+    {
+        if (reset) _continuousSince = traffic.EndUtc;
+        foreach (var (identity, info) in traffic.Processes)
+        {
+            if (reset || _consumedCpu.ContainsKey(identity) || info.HandleExitUtcTicks is not { } exit ||
+                info.KernelTicks is not { } kernel || info.UserTicks is not { } user) continue;
+            (long, long)? baseline = _cpuTimes.TryGetValue(identity, out var prior) ? (prior.Utc.UtcTicks, prior.CpuTicks) : null;
+            var delta = TerminalCpuAccounting.Measure(identity.StartTimeUtcTicks, exit, kernel, user,
+                Math.Max(_collectorStartedUtc.UtcTicks, _continuousSince.UtcTicks), traffic.EndUtc.UtcTicks, _processorCount,
+                baseline, previous.Contains(identity) || _cpuHandles.ContainsKey(identity));
+            if (delta is not null) { cpu[identity] = delta; _consumedCpu[identity] = exit; }
+        }
+        long cutoff = traffic.EndUtc.AddSeconds(-30).UtcTicks;
+        foreach (var id in _consumedCpu.Where(pair => pair.Value < cutoff && !traffic.Processes.ContainsKey(pair.Key))
+            .Select(pair => pair.Key).ToArray()) _consumedCpu.Remove(id);
     }
 
     private MetricAccounting ReadMemoryAccounting(bool ready, ulong total, ulong available, bool reset)
@@ -128,12 +175,13 @@ public sealed partial class WindowsSampler
             traffic.Bytes.TryGetValue(identity, out var bytes);
             SoftwareIdentity? software = process?.Software;
             if (software is null && _softwareHistory.TryGetValue(identity, out var cached)) software = cached.Software;
-            if (software is null && traffic.Processes.TryGetValue(identity, out var info))
+            if (traffic.Processes.TryGetValue(identity, out var info) && (software is null ||
+                software.StatisticsKey is null && software.FilePath is null && info.Path is not null))
             {
                 try { software = _resolver.Resolve(identity.Pid, info.ImageName, info.Path, -1, identity.StartTimeUtcTicks); }
                 catch (Exception ex) when (IsProcessAccessFailure(ex) || ex is IOException) { }
-                if (software is not null) RememberSoftware(identity, software);
             }
+            if (software is { StatisticsKey: null }) software = RememberSoftware(identity, software);
             if (software is null)
             {
                 if (bytes is not null)
@@ -220,12 +268,13 @@ public sealed partial class WindowsSampler
             [StatisticMetric.DiskWrite] = pdhAccounting.DiskWrite
         };
         long cutoff = now - 30 * Stopwatch.Frequency;
-        foreach (var key in _softwareHistory.Where(x => x.Value.Seen < cutoff).Select(x => x.Key).ToArray()) _softwareHistory.Remove(key);
-        if (_softwareHistory.Count > 32768)
-            foreach (var key in _softwareHistory.OrderBy(x => x.Value.Seen).Take(_softwareHistory.Count - 32768).Select(x => x.Key).ToArray()) _softwareHistory.Remove(key);
+        foreach (var key in _softwareHistory.Where(pair => pair.Value.Seen < cutoff && !samples.ContainsKey(pair.Key) &&
+            !_cpuHandles.ContainsKey(pair.Key) && !traffic.Processes.ContainsKey(pair.Key)).Select(pair => pair.Key).ToArray())
+            _softwareHistory.Remove(key);
         return new(_collectorRunId, ++_sequence, startUtc, endUtc, seconds, result,
             new(system, network.Scope, network.Interfaces, pdhAccounting.Adapters, etw,
-                _systemCpuBusyDelta, _systemCpuTotalDelta, _processorCount, totalMemory, pdhAccounting.DedicatedCapacityBytes),
+                _systemCpuBusyDelta, _systemCpuTotalDelta, _processorCount, totalMemory, pdhAccounting.DedicatedCapacityBytes)
+                { GpuEngine = pdhAccounting.GpuEngine },
             reset, _discontinuityReason);
     }
 
@@ -235,6 +284,7 @@ public sealed partial class WindowsSampler
         internal long Ticks = ticks;
         internal long Timestamp = timestamp;
         internal DateTimeOffset Utc = utc;
+        internal bool HasBaseline;
     }
     [DllImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool QueryUnbiasedInterruptTime(out ulong time);
     [DllImport("kernel32.dll", EntryPoint = "GetProcessTimes", SetLastError = true)]

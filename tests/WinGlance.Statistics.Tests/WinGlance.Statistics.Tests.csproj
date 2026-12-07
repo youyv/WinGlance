@@ -1,4 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-  <ItemGroup><ProjectReference Include="../../src/WinGlance.Statistics/WinGlance.Statistics.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../../src/WinGlance.Statistics/WinGlance.Statistics.csproj" /><Compile Include="../DiagnosticIsolation.cs" Link="DiagnosticIsolation.cs" /></ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../src/WinGlance.Windows/Identity/StatisticsIdentity.cs" Link="StatisticsIdentity.cs" />
+    <Compile Include="../../src/WinGlance.Windows/Identity/IdentityPolicy.cs" Link="IdentityPolicy.cs" />
+    <Compile Include="../../src/WinGlance.Windows/Telemetry/TerminalCpuAccounting.cs" Link="TerminalCpuAccounting.cs" />
+    <Compile Include="../../src/WinGlance.Windows/Telemetry/VolumeDevicePaths.cs" Link="VolumeDevicePaths.cs" />
+  </ItemGroup>
 </Project>

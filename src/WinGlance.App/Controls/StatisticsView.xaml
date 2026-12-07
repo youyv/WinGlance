@@ -43,7 +43,7 @@
           <Border Style="{StaticResource Card}">
             <StackPanel Spacing="8">
               <Grid><StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center"><TextBlock Text="资源趋势" FontWeight="SemiBold"/><TextBlock x:Name="TrendHint" Text="按时间聚合 · 空白表示未观测" FontSize="11" Style="{StaticResource Muted}" VerticalAlignment="Center"/></StackPanel><ComboBox x:Name="TrendPicker" AutomationProperties.Name="趋势指标" HorizontalAlignment="Right" Width="128" SelectedIndex="0" SelectionChanged="Trend_Changed"><ComboBoxItem Content="网络流量"/><ComboBoxItem Content="磁盘吞吐"/><ComboBoxItem Content="CPU 占用"/><ComboBoxItem Content="GPU 占用"/><ComboBoxItem Content="内存占用"/><ComboBoxItem Content="专用显存"/></ComboBox></Grid>
-              <local:StatisticsChart x:Name="TrendChart" Height="88"/>
+              <local:StatisticsChart x:Name="TrendChart" Height="88" AutomationProperties.Name="资源趋势；悬停查看同帧峰值贡献，点击应用查看详情"/>
             </StackPanel>
           </Border>
           <Grid><TextBox x:Name="StatsSearch" PlaceholderText="搜索应用名称、进程名或路径" Width="320" HorizontalAlignment="Left" TextChanged="Search_Changed"/><ToggleSwitch x:Name="StatsHideSystem" AutomationProperties.Name="统计隐藏系统进程" OnContent="隐藏 Windows 系统进程" OffContent="显示 Windows 系统进程" HorizontalAlignment="Right" Toggled="HideSystem_Toggled"/></Grid>
@@ -96,7 +96,7 @@
         </InfoBar>
         <InfoBar x:Name="CollectionNotice" Title="采集提示" IsOpen="False" IsClosable="True" Severity="Warning" CloseButtonClick="CollectionNotice_CloseButtonClick"/>
         <Grid><TextBlock x:Name="CollectionStatus" FontSize="11" Style="{StaticResource Muted}" TextTrimming="CharacterEllipsis" Margin="0,0,150,0"/><Button x:Name="StatsReconnectButton" Content="恢复普通采集" Click="Reconnect_Click" HorizontalAlignment="Right" FontSize="11" Padding="8,2"/></Grid>
-        <TextBlock x:Name="SaveStatus" Text="每 30 秒自动保存 · 历史保留 7 天" FontSize="11" Style="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="SaveStatus" Text="等待首次保存 · 历史保留 7 天" FontSize="11" Style="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
       </StackPanel>
     </Grid>
     <Border x:Name="HistoryDetail" Width="390" HorizontalAlignment="Right" Padding="24" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1,0,0,0" Visibility="Collapsed">

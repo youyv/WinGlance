@@ -2,6 +2,11 @@ using Microsoft.Data.Sqlite;
 using WinGlance.Core;
 using WinGlance.Statistics;
 
+DiagnosticIsolation.Ensure();
+if (args is ["--ssd-migrate", var migrationDb, var stage])
+{ await MigrationCrashTests.CrashChild(migrationDb, Enum.Parse<MigrationPoint>(stage)); return 0; }
+if (args is ["--ssd-hour", var hourDirectory, var count])
+{ await SsdHourTests.Measure(hourDirectory, int.Parse(count)); return 0; }
 if (args.Contains("--benchmark")) return await RunBenchmark(args);
 
 var root = Path.Combine(Path.GetTempPath(), "WinGlance.Statistics.Tests-" + Guid.NewGuid().ToString("N"));
@@ -347,6 +352,14 @@ var tests = new List<(string Name, Func<string, Task> Run)>
 
 tests.AddRange(CatalogCleanupTests.Cases);
 tests.AddRange(OptimizationRegressionTests.Cases);
+tests.Add(("Sparse zeros, raw integers and deterministic merge ties", StorageContractTests.SparseAndMerge));
+tests.Add(("UTC flush cadence, monotonic max-age and read-only export", StorageContractTests.CadenceAndExport));
+tests.Add(("Sticky real host identities, concurrent counters and three-endpoint overlap", SsdAccountingTests.IdentityAndIntervals));
+tests.Add(("Atomic frame retry and full-vector dirty comparison", SsdAccountingTests.AtomicCoverage));
+tests.Add(("Versioned icons, baseline and departed cohorts over restart", SsdAccountingTests.CatalogAndVersions));
+tests.Add(("Three process-kill migration recovery points and legacy icon reset", MigrationCrashTests.Run));
+tests.Add(("SSD steady hour counts, idle flush, WAL checksum and write budget", SsdHourTests.Run));
+tests.Add(("Atomic bounded same-frame spike attribution, GPU scope, migration, restart and reset", AttributionRegression.Run));
 tests.AddRange(StatisticsExportTests.Cases);
 tests.AddRange(ExportSelectionTests.Cases);
 tests.AddRange(StatisticsRecordingProgressTests.Cases);
@@ -399,7 +412,14 @@ static async Task<int> RunBenchmark(string[] arguments)
     string directory = index >= 0 && index + 1 < arguments.Length ? Path.GetFullPath(arguments[index + 1]) :
         Path.Combine(Path.GetTempPath(), "WinGlance.Statistics.Benchmark-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(directory);
-    string path = Path.Combine(directory, "benchmark-" + Guid.NewGuid().ToString("N") + ".db");
+    string databaseDirectory = Directory.CreateTempSubdirectory("WinGlance.Benchmark-").FullName;
+    await SsdHourTests.Run(Path.Combine(databaseDirectory, "wal"));
+    foreach (int count in new[] { 100, 250 })
+    {
+        string reportFolder = Directory.CreateDirectory(Path.Combine(directory, "hour-" + count)).FullName;
+        File.Copy(Path.Combine(databaseDirectory, "hour-" + count, "wal-hour.json"), Path.Combine(reportFolder, "wal-hour.json"), true);
+    }
+    string path = Path.Combine(databaseDirectory, "benchmark-" + Guid.NewGuid().ToString("N") + ".db");
     int Option(string name, int fallback)
     { int found = Array.IndexOf(arguments, name); return found >= 0 && found + 1 < arguments.Length ? int.Parse(arguments[found + 1]) : fallback; }
     int appCount = Option("--apps", 300), processesPerApp = Option("--children", 2), samples = Option("--samples", 65);

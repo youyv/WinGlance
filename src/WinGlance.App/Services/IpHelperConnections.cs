@@ -38,7 +38,7 @@ internal sealed record ConnectionReadResult(DateTimeOffset ObservedAt, IReadOnly
 // IP Helper snapshots are requested only by the open details view. They do not capture traffic,
 // perform DNS lookups, or require the enhanced collector. Four tables are sequential snapshots,
 // never represented as one atomic operating-system snapshot.
-internal static class IpHelperConnections
+internal static partial class IpHelperConnections
 {
     internal const int MaximumConnections = 200;
     internal const int MaximumProcesses = 512;
